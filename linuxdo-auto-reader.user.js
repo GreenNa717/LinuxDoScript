@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.6.0
-// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
+// @version      1.7.0
+// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
-// @noframes
+// @match        https://challenges.cloudflare.com/*
 // @updateURL    https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
 // @downloadURL  https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
 // @connect      raw.githubusercontent.com
@@ -50,6 +50,9 @@
     recoveryCooldownMs: 180000,
     gateConfirmMs: 2500,
     gatePollIntervalMs: 5000,
+    gateAutoClickMaxRounds: 8,
+    gateAutoClickRoundIntervalMs: 2500,
+    frameClickMinIntervalMs: 1200,
     watchdogIntervalMs: 15000,
     lockTtlMs: 25000,
     maxConsecutiveFailures: 10,
@@ -58,7 +61,7 @@
     maxVisited: 800,
     skippedTtlMs: 12 * 60 * 60 * 1000,
     maxLogs: 8,
-    version: '1.6.0',
+    version: '1.7.0',
     updateCheckUrls: [
       'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
       'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
@@ -95,6 +98,14 @@
     'form[action*="__cf_chl_"]',
   ];
   const CHALLENGE_TITLE_RE = /just a moment|attention required|checking your browser|请稍候|安全检查/i;
+  const CHALLENGE_FRAME_SELECTORS = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="cdn-cgi/challenge-platform"]',
+    'iframe[src*="cf-chl"]',
+    'iframe#cf-challenge-iframe',
+    'iframe[title*="Cloudflare"]',
+  ];
+  const CHALLENGE_TEXT_RE = /verify you are human|确认你是人类|验证你是人类|验证您是真人|are you human/i;
 
   const storage = createStorage();
   const state = loadJson(KEY_STATE, createDefaultState());
@@ -114,6 +125,15 @@
   let checkingUpdate = false;
   let updateFeedback = null;
   let availableUpdate = null;
+  let gateAutoClickTimerId = null;
+  let gateAutoClickRound = 0;
+  let gateAutoClickExhausted = false;
+  let gateAutoClickSentLogged = false;
+  let gateAutoClickNoFrameLogged = false;
+  let frameStatusLogged = false;
+  let frameCheckedLogged = false;
+  let frameHelperStarted = false;
+  let frameHelperLastClickAt = 0;
   const activeWaitCancels = new Set();
 
   let panel;
@@ -165,12 +185,27 @@
   }
 
   function bootstrap() {
+    let isSubFrame = false;
+    try {
+      isSubFrame = pageWindow.top !== pageWindow;
+    } catch {
+      isSubFrame = true;
+    }
+
+    if (isSubFrame || location.hostname !== 'linux.do') {
+      if (isSubFrame) {
+        startFrameChallengeHelper();
+      }
+      return;
+    }
+
     normalizeState();
     panel = createPanel();
     if (!panel) return;
     cacheUiRefs();
     bindUiEvents();
     installRouteAndLifecycleWatchers();
+    pageWindow.addEventListener('message', handleChallengeFrameStatusMessage);
     applyTheme();
     applyPanelCollapsed();
     applyPanelPosition();
@@ -407,6 +442,7 @@
           if (!gate && hasMainOutletContent()) {
             state.waitingGateReason = '';
             saveState();
+            stopGateAutoClick();
             addLog('人机验证已通过，自动恢复浏览');
             scheduleResume(500);
           }
@@ -443,6 +479,7 @@
     if (state.running && state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
       state.waitingGateReason = '';
       saveState();
+      stopGateAutoClick();
       addLog('页面已恢复正常，自动继续浏览');
       scheduleResume(400);
       return;
@@ -458,6 +495,7 @@
       if (!detectGateState() && hasMainOutletContent()) {
         state.waitingGateReason = '';
         saveState();
+        stopGateAutoClick();
         addLog('验证已完成，自动恢复浏览');
         scheduleResume(300);
       }
@@ -544,6 +582,7 @@
     state.cooldownUntil = Date.now() + safeDelayMs;
     state.cooldownReason = reason;
     state.waitingGateReason = '';
+    stopGateAutoClick();
     const msg = `${reason}，${waitSec} 秒后自动恢复`;
     updateStatus(msg);
     addLog(msg);
@@ -581,6 +620,7 @@
     addLog(`等待验证：${reason}`);
     saveState();
     syncUi();
+    startGateAutoClick();
 
     clearRetryTimer();
     retryDeadline = Date.now() + CONFIG.gatePollIntervalMs;
@@ -592,6 +632,7 @@
       if (!gate && hasMainOutletContent()) {
         state.waitingGateReason = '';
         saveState();
+        stopGateAutoClick();
         addLog('人机验证已通过，自动恢复浏览');
         void run();
       } else {
@@ -624,6 +665,262 @@
 
     enterGateWait(gate.reason, epoch);
     return true;
+  }
+
+  function getOriginHostname(origin) {
+    try {
+      return new URL(origin).hostname;
+    } catch {
+      return '';
+    }
+  }
+
+  function findChallengeFrames() {
+    const frames = [];
+    for (const selector of CHALLENGE_FRAME_SELECTORS) {
+      for (const frame of document.querySelectorAll(selector)) {
+        if (!frame || frame.tagName !== 'IFRAME') continue;
+        if (!isVisible(frame)) continue;
+        const rect = frame.getBoundingClientRect();
+        if (rect.width < 40 || rect.height < 20) continue;
+        if (!frames.includes(frame)) {
+          frames.push(frame);
+        }
+      }
+    }
+    return frames;
+  }
+
+  function requestChallengeFrameClick() {
+    const frames = findChallengeFrames();
+    let sent = 0;
+    for (const frame of frames) {
+      try {
+        const frameUrl = frame.src ? new URL(frame.src, location.href) : null;
+        if (!frameUrl || (frameUrl.protocol !== 'https:' && frameUrl.protocol !== 'http:')) continue;
+        if (!frame.contentWindow) continue;
+        frame.contentWindow.postMessage(
+          { __ldAutoReader: 'click-challenge', version: CONFIG.version },
+          frameUrl.origin,
+        );
+        sent += 1;
+      } catch {
+        // 忽略跨域、框架已卸载等瞬时错误
+      }
+    }
+    return sent;
+  }
+
+  function startGateAutoClick() {
+    if (gateAutoClickExhausted || gateAutoClickTimerId !== null) return;
+    gateAutoClickRound = 0;
+    gateAutoClickSentLogged = false;
+    gateAutoClickNoFrameLogged = false;
+    frameStatusLogged = false;
+    frameCheckedLogged = false;
+    gateAutoClickTimerId = setInterval(tickGateAutoClick, CONFIG.gateAutoClickRoundIntervalMs);
+    tickGateAutoClick();
+  }
+
+  function tickGateAutoClick() {
+    if (!state.running || !state.waitingGateReason) {
+      stopGateAutoClick();
+      return;
+    }
+    if (gateAutoClickRound >= CONFIG.gateAutoClickMaxRounds) {
+      gateAutoClickExhausted = true;
+      stopGateAutoClick(false);
+      addLog('自动点击验证已尝试多轮，如仍显示验证请手动点击一次');
+      return;
+    }
+
+    gateAutoClickRound += 1;
+    const sent = requestChallengeFrameClick();
+    if (sent > 0) {
+      if (!gateAutoClickSentLogged) {
+        gateAutoClickSentLogged = true;
+        addLog(`已向 ${sent} 个 Cloudflare 验证框架发送自动点击请求`);
+      }
+    } else if (!gateAutoClickNoFrameLogged) {
+      gateAutoClickNoFrameLogged = true;
+      addLog('暂未发现可自动点击的 Cloudflare 验证框架，将继续尝试');
+    }
+  }
+
+  function stopGateAutoClick(resetExhausted = true) {
+    if (gateAutoClickTimerId !== null) {
+      clearInterval(gateAutoClickTimerId);
+      gateAutoClickTimerId = null;
+    }
+    gateAutoClickRound = 0;
+    gateAutoClickSentLogged = false;
+    gateAutoClickNoFrameLogged = false;
+    if (resetExhausted) {
+      gateAutoClickExhausted = false;
+    }
+  }
+
+  function handleChallengeFrameStatusMessage(event) {
+    const data = event.data;
+    if (!data || typeof data !== 'object' || data.__ldAutoReader !== 'challenge-frame-status') return;
+    if (getOriginHostname(event.origin) !== 'challenges.cloudflare.com') return;
+
+    const status = String(data.status || '');
+    if (status === 'clicked') {
+      if (!frameStatusLogged) {
+        frameStatusLogged = true;
+        addLog('已在 Cloudflare 验证框架内自动点击人机验证');
+      }
+      return;
+    }
+    if (status === 'checked') {
+      if (!frameCheckedLogged) {
+        frameCheckedLogged = true;
+        addLog('验证框架报告已通过验证，等待页面自动恢复');
+      }
+      return;
+    }
+    if (status === 'no-widget' && !gateAutoClickNoFrameLogged) {
+      gateAutoClickNoFrameLogged = true;
+      addLog('验证框架内未找到可点击的验证控件，请手动完成验证');
+    }
+  }
+
+  function startFrameChallengeHelper() {
+    if (frameHelperStarted) return;
+    if (location.hostname !== 'challenges.cloudflare.com') return;
+    frameHelperStarted = true;
+    pageWindow.addEventListener('message', handleChallengeFrameAuthMessage);
+  }
+
+  function handleChallengeFrameAuthMessage(event) {
+    if (getOriginHostname(event.origin) !== 'linux.do') return;
+    const data = event.data;
+    if (!data || typeof data !== 'object' || data.__ldAutoReader !== 'click-challenge') return;
+
+    const now = Date.now();
+    if (now - frameHelperLastClickAt < CONFIG.frameClickMinIntervalMs) return;
+    frameHelperLastClickAt = now;
+
+    if (isFrameChallengeSolved()) {
+      postChallengeFrameStatus(event.origin, 'checked');
+      return;
+    }
+
+    const target = findFrameChallengeTarget();
+    if (!target) {
+      postChallengeFrameStatus(event.origin, 'no-widget');
+      return;
+    }
+
+    clickChallengeElement(target);
+    postChallengeFrameStatus(event.origin, 'clicked');
+  }
+
+  function postChallengeFrameStatus(parentOrigin, status) {
+    try {
+      pageWindow.parent.postMessage(
+        { __ldAutoReader: 'challenge-frame-status', status, version: CONFIG.version },
+        parentOrigin,
+      );
+    } catch {
+      // 父页面可能已关闭，忽略
+    }
+  }
+
+  function isFrameChallengeSolved() {
+    const checkbox = document.querySelector('input[type="checkbox"]');
+    if (checkbox && checkbox.checked) return true;
+    return Boolean(document.querySelector('.ctp-success, .cb-success, #challenge-success, [data-state="success"]'));
+  }
+
+  function findFrameChallengeTarget() {
+    const checkbox = document.querySelector('input[type="checkbox"]:not([disabled])');
+    if (checkbox && isVisible(checkbox)) return checkbox;
+
+    const textSelectors = [
+      'label.ctp-checkbox-label',
+      'label.cb-lb',
+      'label[for]',
+      'label',
+      '[role="checkbox"]',
+      'button',
+    ];
+    for (const selector of textSelectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (!isVisible(element)) continue;
+        if (!CHALLENGE_TEXT_RE.test((element.textContent || '').trim())) continue;
+        return element;
+      }
+    }
+
+    // Turnstile 的复选框可能被隐藏，仅在所属验证容器可见时才点击，避免控件尚未渲染时误点
+    if (checkbox) {
+      const wrapper = checkbox.closest('label, .ctp-checkbox-container, #challenge-stage, #cf-stage, form');
+      if (wrapper && isVisible(wrapper)) return wrapper;
+    }
+
+    const stage = document.querySelector('#challenge-stage, .ctp-checkbox-container, #cf-stage');
+    if (stage && isVisible(stage) && CHALLENGE_TEXT_RE.test((stage.textContent || '').trim())) {
+      return stage;
+    }
+    return null;
+  }
+
+  function clickChallengeElement(element) {
+    try {
+      if (typeof element.scrollIntoView === 'function') {
+        element.scrollIntoView({ block: 'center', inline: 'center' });
+      }
+    } catch {
+      // 忽略滚动失败
+    }
+    try {
+      if (typeof element.focus === 'function') {
+        element.focus({ preventScroll: true });
+      }
+    } catch {
+      // 忽略聚焦失败
+    }
+
+    let rect = { left: 0, top: 0, width: 0, height: 0 };
+    try {
+      rect = element.getBoundingClientRect();
+    } catch {
+      // 忽略尺寸读取失败
+    }
+    const clientX = Math.round(rect.left + Math.min(rect.width || 0, 160) / 2);
+    const clientY = Math.round(rect.top + (rect.height || 0) / 2);
+    const base = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX,
+      clientY,
+      button: 0,
+      buttons: 1,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+    };
+    const dispatch = (type, options, isPointer = true) => {
+      try {
+        const event = isPointer ? new PointerEvent(type, options) : new MouseEvent(type, options);
+        element.dispatchEvent(event);
+      } catch {
+        // 忽略事件构造或派发失败
+      }
+    };
+
+    dispatch('pointerover', base);
+    dispatch('pointerenter', { ...base, bubbles: false });
+    dispatch('pointermove', base);
+    dispatch('pointerdown', base);
+    dispatch('mousedown', base, false);
+    dispatch('pointerup', { ...base, buttons: 0 });
+    dispatch('mouseup', { ...base, buttons: 0 }, false);
+    dispatch('click', { ...base, buttons: 0 }, false);
   }
 
   async function run() {
@@ -1217,6 +1514,7 @@
 
   function stop(reason = '') {
     bumpRunEpoch();
+    stopGateAutoClick();
     releaseLockIfOwned();
     standbyByLock = false;
     navigationInFlight = false;
@@ -1240,6 +1538,7 @@
 
   function start() {
     bumpRunEpoch();
+    stopGateAutoClick();
     navigationInFlight = false;
     standbyByLock = false;
     state.listSweepTriedCount = 0;
