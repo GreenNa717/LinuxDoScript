@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.5.0
-// @description  自动浏览 Linux.do 未读帖子，支持版本更新检测与选择升级、话题加载失败自动重试跳过、人机认证/登录失效保护、随机防风控节拍、后台退避重试、SPA 无刷新跳转、数据看板。
+// @version      1.6.0
+// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @noframes
 // @updateURL    https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
@@ -19,8 +19,10 @@
   'use strict';
 
   const CONFIG = {
-    // 如果你希望按 /new 扫描，把这里改成 ['/new']。
-    listPaths: ['/unseen'],
+    // 默认智能轮换列表顺序，也可在看板中切换为单列表模式。
+    autoListPaths: ['/unseen', '/new', '/unread'],
+    listPaths: ['/unseen', '/new', '/unread', '/latest'],
+    defaultListMode: 'auto',
     defaultReviewWaitMs: 5000,
     minReviewWaitMs: 1000,
     maxReviewWaitMs: 60000,
@@ -28,8 +30,8 @@
     waitJitterMaxRatio: 1.35,
     scrollIntervalMinMs: 550,
     scrollIntervalMaxMs: 1100,
-    scrollPassesMin: 3,
-    scrollPassesMax: 5,
+    scrollPassesMin: 2,
+    scrollPassesMax: 8,
     preClickMinMs: 800,
     preClickMaxMs: 2200,
     restEveryTopics: 15,
@@ -38,17 +40,25 @@
     pageReadyTimeoutMs: 45000,
     topicReadyTimeoutMs: 25000,
     spaNavigateTimeoutMs: 4500,
+    hiddenSpaNavigateTimeoutMs: 10000,
     emptyListRetryMinMs: 45000,
     emptyListRetryMaxMs: 75000,
     retryBaseDelayMs: 5000,
     retryMaxDelayMs: 60000,
+    rateLimitCooldownMinMs: 180000,
+    rateLimitCooldownMaxMs: 360000,
+    recoveryCooldownMs: 180000,
+    gateConfirmMs: 2500,
+    gatePollIntervalMs: 5000,
     watchdogIntervalMs: 15000,
+    lockTtlMs: 25000,
     maxConsecutiveFailures: 10,
     spaCyclesBeforeReload: 40,
     uiZIndex: 2147483647,
-    maxVisited: 500,
+    maxVisited: 800,
+    skippedTtlMs: 12 * 60 * 60 * 1000,
     maxLogs: 8,
-    version: '1.5.0',
+    version: '1.6.0',
     updateCheckUrls: [
       'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
       'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
@@ -64,6 +74,9 @@
 
   const KEY_STATE = 'ld-auto-reader-state';
   const KEY_VISITED = 'ld-auto-reader-visited';
+  const KEY_SKIPPED = 'ld-auto-reader-skipped';
+  const KEY_LOCK = 'ld-auto-reader-lock';
+  const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const TOPIC_LINK_SELECTORS = [
     '#topic-list a.title[href*="/t/"]',
     '.topic-list a.title[href*="/t/"]',
@@ -73,7 +86,7 @@
   const TOPIC_POST_SELECTOR = '.topic-post, #post_1, .post-stream';
   const TOPIC_ERROR_SELECTOR = '.topic-error, .not-found-topic';
   const TOPIC_ERROR_TEXT_RE = /无法加载该话题|可能是由于连接问题|couldn't load that topic|unable to load/i;
-  const SHOW_MORE_SELECTOR = '.show-more a, .alert.alert-info a, button.show-more';
+  const SHOW_MORE_SELECTOR = '.show-more a, .show-more button, .alert.alert-info a, .alert.alert-info button, button.show-more, .topic-list-bottom button';
   const CHALLENGE_SELECTORS = [
     '#challenge-running',
     '#challenge-form',
@@ -86,6 +99,7 @@
   const storage = createStorage();
   const state = loadJson(KEY_STATE, createDefaultState());
   const visited = new Set(loadJson(KEY_VISITED, []));
+  const skippedTopics = loadSkippedTopics();
   const failedTopicAttempts = new Map();
 
   let busy = false;
@@ -95,6 +109,8 @@
   let watchdogTimerId = null;
   let navigationInFlight = false;
   let lastObservedHref = location.href;
+  let lastSpaListUrl = '';
+  let standbyByLock = false;
   let checkingUpdate = false;
   let updateFeedback = null;
   let availableUpdate = null;
@@ -107,6 +123,7 @@
   let visitedEl;
   let waitInputEl;
   let waitHintEl;
+  let listModeEl;
   let themeToggleEl;
   let collapseToggleEl;
   let checkUpdateBtnEl;
@@ -122,6 +139,9 @@
   function createDefaultState() {
     return {
       running: false,
+      listMode: CONFIG.defaultListMode,
+      listPathIndex: 0,
+      listSweepTriedCount: 0,
       listUrl: '',
       pendingTopicId: '',
       lastCountedTopicId: '',
@@ -133,6 +153,9 @@
       consecutiveFailures: 0,
       spaCycles: 0,
       topicsSinceRest: 0,
+      cooldownUntil: 0,
+      cooldownReason: '',
+      waitingGateReason: '',
       lastUpdateCheckAt: 0,
       ignoredUpdateVersion: '',
       statusText: '',
@@ -155,8 +178,18 @@
     window.addEventListener('resize', keepPanelInViewport);
 
     if (state.running) {
-      addLog('页面就绪，恢复自动浏览');
-      scheduleResume(randomInt(800, 1500));
+      if (state.cooldownUntil > Date.now()) {
+        const remainMs = state.cooldownUntil - Date.now();
+        const remainSec = Math.max(1, Math.round(remainMs / 1000));
+        updateStatus(`${state.cooldownReason || '冷却等待中'}，剩余 ${remainSec} 秒后自动恢复`);
+        scheduleResume(remainMs);
+      } else {
+        state.cooldownUntil = 0;
+        state.cooldownReason = '';
+        saveState();
+        addLog('页面就绪，恢复自动浏览');
+        scheduleResume(randomInt(800, 1500));
+      }
     }
 
     scheduleAutoUpdateCheck();
@@ -164,6 +197,16 @@
 
   function normalizeState() {
     if (typeof state.running !== 'boolean') state.running = false;
+    const validModes = ['auto', ...CONFIG.listPaths];
+    if (!validModes.includes(state.listMode)) state.listMode = CONFIG.defaultListMode;
+    if (typeof state.listPathIndex !== 'number' || !Number.isFinite(state.listPathIndex) || state.listPathIndex < 0) {
+      state.listPathIndex = 0;
+    }
+    state.listPathIndex = Math.floor(state.listPathIndex) % CONFIG.autoListPaths.length;
+    if (typeof state.listSweepTriedCount !== 'number' || !Number.isFinite(state.listSweepTriedCount) || state.listSweepTriedCount < 0) {
+      state.listSweepTriedCount = 0;
+    }
+    state.listSweepTriedCount = Math.floor(state.listSweepTriedCount);
     if (typeof state.listUrl !== 'string') state.listUrl = '';
     if (typeof state.pendingTopicId !== 'string') state.pendingTopicId = '';
     if (typeof state.lastCountedTopicId !== 'string') state.lastCountedTopicId = '';
@@ -191,6 +234,11 @@
     if (typeof state.topicsSinceRest !== 'number' || !Number.isFinite(state.topicsSinceRest)) {
       state.topicsSinceRest = 0;
     }
+    if (typeof state.cooldownUntil !== 'number' || !Number.isFinite(state.cooldownUntil)) {
+      state.cooldownUntil = 0;
+    }
+    if (typeof state.cooldownReason !== 'string') state.cooldownReason = '';
+    if (typeof state.waitingGateReason !== 'string') state.waitingGateReason = '';
     if (typeof state.lastUpdateCheckAt !== 'number' || !Number.isFinite(state.lastUpdateCheckAt)) {
       state.lastUpdateCheckAt = 0;
     }
@@ -246,6 +294,39 @@
     location.href = url;
   }
 
+  function readTabLock() {
+    const lock = loadJson(KEY_LOCK, null);
+    if (!lock || typeof lock !== 'object' || typeof lock.tabId !== 'string' || typeof lock.expiresAt !== 'number') {
+      return null;
+    }
+    return lock;
+  }
+
+  function tryAcquireLock() {
+    const now = Date.now();
+    const lock = readTabLock();
+    if (lock && lock.tabId !== TAB_ID && lock.expiresAt > now) {
+      return false;
+    }
+    saveJson(KEY_LOCK, { tabId: TAB_ID, expiresAt: now + CONFIG.lockTtlMs });
+    const confirmed = readTabLock();
+    return Boolean(confirmed && confirmed.tabId === TAB_ID);
+  }
+
+  function renewLockIfOwned() {
+    const lock = readTabLock();
+    if (!lock || lock.tabId === TAB_ID || lock.expiresAt <= Date.now()) {
+      saveJson(KEY_LOCK, { tabId: TAB_ID, expiresAt: Date.now() + CONFIG.lockTtlMs });
+    }
+  }
+
+  function releaseLockIfOwned() {
+    const lock = readTabLock();
+    if (lock && lock.tabId === TAB_ID) {
+      storage.removeItem(KEY_LOCK);
+    }
+  }
+
   function installRouteAndLifecycleWatchers() {
     if (!pageWindow.__ldAutoReaderRouteHooked) {
       pageWindow.__ldAutoReaderRouteHooked = true;
@@ -277,14 +358,77 @@
     window.addEventListener('online', () => {
       wakeUpIfNeeded('网络恢复，恢复检查');
     });
+    window.addEventListener('storage', (event) => {
+      if (event.key === KEY_STATE) {
+        const latest = loadJson(KEY_STATE, null);
+        if (latest && latest.running === false && state.running) {
+          bumpRunEpoch();
+          releaseLockIfOwned();
+          standbyByLock = false;
+          navigationInFlight = false;
+          state.running = false;
+          state.pendingTopicId = '';
+          state.cooldownUntil = 0;
+          state.cooldownReason = '';
+          state.waitingGateReason = '';
+          state.statusText = latest.statusText || '';
+          state.lastStopReason = latest.lastStopReason || '';
+          syncUi();
+          return;
+        }
+        if (latest && latest.running === true && !state.running) {
+          state.running = true;
+          state.listMode = latest.listMode || state.listMode;
+          state.reviewWaitMs = latest.reviewWaitMs || state.reviewWaitMs;
+          scheduleResume(500);
+          return;
+        }
+      }
+      if (event.key === KEY_LOCK && state.running && standbyByLock && !busy) {
+        if (tryAcquireLock()) {
+          standbyByLock = false;
+          addLog('主控标签页已释放，接管自动浏览');
+          scheduleResume(400);
+        }
+      }
+    });
     window.addEventListener('beforeunload', () => {
       navigationInFlight = true;
+      releaseLockIfOwned();
     });
 
     if (watchdogTimerId === null) {
       watchdogTimerId = setInterval(() => {
         handlePossibleRouteChange();
-        if (state.running && !busy && !navigationInFlight && retryTimerId === null) {
+        if (!state.running) return;
+
+        if (state.waitingGateReason) {
+          const gate = detectGateState();
+          if (!gate && hasMainOutletContent()) {
+            state.waitingGateReason = '';
+            saveState();
+            addLog('人机验证已通过，自动恢复浏览');
+            scheduleResume(500);
+          }
+          return;
+        }
+
+        if (standbyByLock) {
+          if (tryAcquireLock()) {
+            standbyByLock = false;
+            addLog('接管自动化主控权，继续浏览');
+            scheduleResume(400);
+          }
+          return;
+        }
+
+        if (busy) {
+          renewLockIfOwned();
+        } else if (!navigationInFlight && retryTimerId === null) {
+          if (state.cooldownUntil > Date.now()) {
+            scheduleResume(state.cooldownUntil - Date.now());
+            return;
+          }
           addLog('看门狗唤醒任务');
           void run();
         }
@@ -296,42 +440,60 @@
     if (location.href === lastObservedHref) return;
     lastObservedHref = location.href;
     navigationInFlight = false;
-    if (state.running && !busy && retryTimerId === null) {
+    if (state.running && state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
+      state.waitingGateReason = '';
+      saveState();
+      addLog('页面已恢复正常，自动继续浏览');
+      scheduleResume(400);
+      return;
+    }
+    if (state.running && !busy && retryTimerId === null && !state.waitingGateReason) {
       scheduleResume(350);
     }
   }
 
   function wakeUpIfNeeded(reason) {
     if (!state.running || busy || navigationInFlight) return;
+    if (state.waitingGateReason) {
+      if (!detectGateState() && hasMainOutletContent()) {
+        state.waitingGateReason = '';
+        saveState();
+        addLog('验证已完成，自动恢复浏览');
+        scheduleResume(300);
+      }
+      return;
+    }
     if (retryTimerId !== null && Date.now() < retryDeadline) return;
     addLog(reason);
     scheduleResume(250);
   }
 
+  function hasMainOutletContent() {
+    return Boolean(document.querySelector('#main-outlet, .topic-list, .topic-post, #post_1'));
+  }
+
   function detectGateState() {
-    const hasMainContent = Boolean(
-      document.querySelector('#main-outlet, .topic-list, .topic-post, #post_1'),
-    );
+    const hasMainContent = hasMainOutletContent();
 
     if (!hasMainContent) {
       if (CHALLENGE_TITLE_RE.test(document.title || '')) {
-        return '检测到 Cloudflare 人机验证，请手动完成后再点击开始';
+        return { type: 'challenge', reason: '检测到 Cloudflare 人机验证，通过后将自动继续' };
       }
       for (const selector of CHALLENGE_SELECTORS) {
         if (document.querySelector(selector)) {
-          return '检测到 Cloudflare 人机验证，请手动完成后再点击开始';
+          return { type: 'challenge', reason: '检测到 Cloudflare 人机验证，通过后将自动继续' };
         }
       }
       for (const frame of document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]')) {
         const rect = frame.getBoundingClientRect();
         if (rect.width > 50 && rect.height > 30) {
-          return '检测到可见的人机验证框，请手动完成后再点击开始';
+          return { type: 'challenge', reason: '检测到可见的人机验证框，通过后将自动继续' };
         }
       }
     }
 
     if (location.pathname === '/login') {
-      return '检测到跳转至登录页，请重新登录后再点击开始';
+      return { type: 'hard', reason: '检测到跳转至登录页，请重新登录后再点击开始' };
     }
 
     const body = document.body;
@@ -342,14 +504,14 @@
       && !document.querySelector('.current-user')
       && hasMainContent
     ) {
-      return '检测到当前未登录 Linux.do，请先登录后再点击开始';
+      return { type: 'hard', reason: '检测到当前未登录 Linux.do，请先登录后再点击开始' };
     }
 
     if (!hasMainContent && body && /too many requests|rate limit|error 429/i.test(body.textContent || '')) {
-      return '检测到请求频率受限（429），已暂停以保护账号';
+      return { type: 'ratelimit', reason: '检测到请求频率受限（429）' };
     }
 
-    return '';
+    return null;
   }
 
   function findTopicRetryButton() {
@@ -373,22 +535,124 @@
     return false;
   }
 
-  function abortIfGateDetected() {
-    const gateReason = detectGateState();
-    if (!gateReason) return false;
-    stop(gateReason);
+  function enterAutoCooldown(reason, delayMs, shouldReloadOnResume = false) {
+    if (!state.running) return;
+    bumpRunEpoch();
+    const epoch = runEpoch;
+    const safeDelayMs = Math.max(5000, delayMs);
+    const waitSec = Math.round(safeDelayMs / 1000);
+    state.cooldownUntil = Date.now() + safeDelayMs;
+    state.cooldownReason = reason;
+    state.waitingGateReason = '';
+    const msg = `${reason}，${waitSec} 秒后自动恢复`;
+    updateStatus(msg);
+    addLog(msg);
+    saveState();
+    syncUi();
+
+    clearRetryTimer();
+    retryDeadline = state.cooldownUntil;
+    retryTimerId = setTimeout(() => {
+      retryTimerId = null;
+      retryDeadline = 0;
+      if (!isRunActive(epoch) || busy || navigationInFlight) return;
+      state.cooldownUntil = 0;
+      state.cooldownReason = '';
+      saveState();
+      if (shouldReloadOnResume) {
+        const target = state.listUrl || pickListUrl();
+        if (target) {
+          triggerHardNavigation(target);
+          return;
+        }
+      }
+      void run();
+    }, safeDelayMs);
+  }
+
+  function enterGateWait(reason, epoch) {
+    if (!isRunActive(epoch)) return;
+    bumpRunEpoch();
+    const nextEpoch = runEpoch;
+    state.waitingGateReason = reason;
+    state.cooldownUntil = 0;
+    state.cooldownReason = '';
+    updateStatus(`暂停等待：${reason}`);
+    addLog(`等待验证：${reason}`);
+    saveState();
+    syncUi();
+
+    clearRetryTimer();
+    retryDeadline = Date.now() + CONFIG.gatePollIntervalMs;
+    retryTimerId = setTimeout(() => {
+      retryTimerId = null;
+      retryDeadline = 0;
+      if (!isRunActive(nextEpoch) || busy || navigationInFlight) return;
+      const gate = detectGateState();
+      if (!gate && hasMainOutletContent()) {
+        state.waitingGateReason = '';
+        saveState();
+        addLog('人机验证已通过，自动恢复浏览');
+        void run();
+      } else {
+        enterGateWait((gate && gate.reason) || reason, nextEpoch);
+      }
+    }, CONFIG.gatePollIntervalMs);
+  }
+
+  async function abortIfGateDetected(epoch = runEpoch) {
+    let gate = detectGateState();
+    if (!gate) return false;
+
+    // 防止页面刚跳转或首屏挂载瞬间，因隐藏 Turnstile iframe 尚未切换而误判
+    if (gate.type !== 'hard' && !hasMainOutletContent()) {
+      await waitFor(() => hasMainOutletContent() || !detectGateState(), CONFIG.gateConfirmMs, epoch);
+      if (!isRunActive(epoch)) return true;
+      gate = detectGateState();
+      if (!gate) return false;
+    }
+
+    if (gate.type === 'hard') {
+      stop(gate.reason);
+      return true;
+    }
+    if (gate.type === 'ratelimit') {
+      const delayMs = randomInt(CONFIG.rateLimitCooldownMinMs, CONFIG.rateLimitCooldownMaxMs);
+      enterAutoCooldown(gate.reason, delayMs, true);
+      return true;
+    }
+
+    enterGateWait(gate.reason, epoch);
     return true;
   }
 
   async function run() {
     if (busy || !state.running) return;
+    if (state.cooldownUntil > 0) {
+      const remainMs = state.cooldownUntil - Date.now();
+      if (remainMs > 0) {
+        scheduleResume(remainMs + 50);
+        return;
+      }
+      state.cooldownUntil = 0;
+      state.cooldownReason = '';
+      saveState();
+    }
+    if (!tryAcquireLock()) {
+      standbyByLock = true;
+      updateStatus('待命中：其他标签页正在执行自动浏览');
+      syncUi();
+      return;
+    }
+    standbyByLock = false;
     clearRetryTimer();
     busy = true;
     const epoch = runEpoch;
 
     try {
       while (isRunActive(epoch)) {
-        if (abortIfGateDetected()) return;
+        renewLockIfOwned();
+        if (await abortIfGateDetected(epoch)) return;
 
         if (isTopicPage()) {
           const completed = await inspectCurrentTopic(epoch);
@@ -429,14 +693,14 @@
   }
 
   async function openNextTopic(epoch) {
-    updateStatus('等待帖子列表加载...');
+    updateStatus(`等待列表 (${getActiveListPath()}) 加载...`);
     const ready = await waitFor(
       () => queryTopicLinks().length > 0 || Boolean(detectGateState()),
       CONFIG.pageReadyTimeoutMs,
       epoch,
     );
     if (!isRunActive(epoch)) return false;
-    if (abortIfGateDetected()) return false;
+    if (await abortIfGateDetected(epoch)) return false;
 
     if (!ready) {
       handleRecoverableFailure('等待帖子列表超时', epoch, true);
@@ -447,14 +711,18 @@
     if (links.length === 0) {
       links = await tryLoadMoreTopics(epoch);
       if (!isRunActive(epoch)) return false;
-      if (abortIfGateDetected()) return false;
+      if (await abortIfGateDetected(epoch)) return false;
     }
 
     if (links.length === 0) {
+      const switched = await tryRotateNextList(epoch);
+      if (switched) return true;
+      if (!isRunActive(epoch)) return false;
       scheduleListRefreshWait(epoch);
       return false;
     }
 
+    state.listSweepTriedCount = 0;
     const nextLink = links[0];
     const topicId = getTopicId(nextLink.href);
     if (!topicId) {
@@ -465,10 +733,11 @@
     const thinkDelayMs = randomInt(CONFIG.preClickMinMs, CONFIG.preClickMaxMs);
     updateStatus(`准备打开帖子 ${topicId}`);
     if (!(await wait(thinkDelayMs, epoch))) return false;
-    if (abortIfGateDetected()) return false;
+    if (await abortIfGateDetected(epoch)) return false;
 
     state.pendingTopicId = topicId;
     state.listUrl = location.href;
+    lastSpaListUrl = location.href;
     saveState();
     syncUi();
 
@@ -483,6 +752,36 @@
       addLog(`帖子 ${topicId} 回退整页跳转`);
       triggerHardNavigation(nextLink.href);
     }
+    return false;
+  }
+
+  async function tryRotateNextList(epoch) {
+    if (state.listMode !== 'auto') return false;
+    const paths = CONFIG.autoListPaths;
+    if (paths.length <= 1) return false;
+
+    state.listSweepTriedCount += 1;
+    if (state.listSweepTriedCount >= paths.length) {
+      state.listSweepTriedCount = 0;
+      state.listPathIndex = 0;
+      state.listUrl = pickListUrl();
+      saveState();
+      return false;
+    }
+
+    state.listPathIndex = (state.listPathIndex + 1) % paths.length;
+    const nextPath = getActiveListPath();
+    const nextUrl = new URL(nextPath, location.origin).href;
+    state.listUrl = nextUrl;
+    saveState();
+    addLog(`当前列表暂无新帖，切换至 ${nextPath}`);
+    updateStatus(`切换列表 ${nextPath}`);
+
+    const switchedInSpa = await navigateToListInSpa(nextUrl, epoch);
+    if (!isRunActive(epoch)) return false;
+    if (switchedInSpa) return true;
+
+    triggerHardNavigation(nextUrl);
     return false;
   }
 
@@ -513,7 +812,7 @@
     if (!isRunActive(epoch)) return;
     const delayMs = randomInt(CONFIG.emptyListRetryMinMs, CONFIG.emptyListRetryMaxMs);
     const waitSec = Math.round(delayMs / 1000);
-    const msg = `暂无未读新帖，${waitSec} 秒后刷新列表`;
+    const msg = `所有列表暂无未读新帖，${waitSec} 秒后刷新重扫`;
     updateStatus(msg);
     addLog(msg);
     clearRetryTimer();
@@ -522,7 +821,10 @@
       retryTimerId = null;
       retryDeadline = 0;
       if (!isRunActive(epoch) || busy || navigationInFlight) return;
-      const target = state.listUrl || pickListUrl();
+      state.listPathIndex = 0;
+      const target = pickListUrl();
+      state.listUrl = target;
+      saveState();
       if (target) {
         triggerHardNavigation(target);
       } else {
@@ -544,7 +846,7 @@
 
     return waitFor(
       () => getTopicId(location.href) === topicId || (location.href !== previousHref && isTopicPage()),
-      CONFIG.spaNavigateTimeoutMs,
+      getEffectiveSpaTimeoutMs(),
       epoch,
     );
   }
@@ -564,7 +866,7 @@
       epoch,
     );
     if (!isRunActive(epoch)) return false;
-    if (abortIfGateDetected()) return false;
+    if (await abortIfGateDetected(epoch)) return false;
 
     if (detectTopicError() || !postReady) {
       const retryBtn = findTopicRetryButton();
@@ -574,7 +876,7 @@
         updateStatus(`帖子 ${topicId} 加载异常，${cooldownSec} 秒后点击页面重试`);
         addLog(`帖子 ${topicId} 加载异常，${cooldownSec} 秒后页内重试`);
         if (!(await wait(cooldownMs, epoch))) return false;
-        if (abortIfGateDetected()) return false;
+        if (await abortIfGateDetected(epoch)) return false;
 
         try {
           retryBtn.click();
@@ -589,46 +891,49 @@
           epoch,
         );
         if (!isRunActive(epoch)) return false;
-        if (abortIfGateDetected()) return false;
+        if (await abortIfGateDetected(epoch)) return false;
       }
     }
 
     if (!postReady || detectTopicError() || !document.querySelector(TOPIC_POST_SELECTOR)) {
-      rememberVisited(topicId);
+      rememberSkipped(topicId);
       addLog(`帖子 ${topicId} 重试后仍无法加载，已跳过并准备返回列表`);
       handleRecoverableFailure(`帖子 ${topicId} 无法加载`, epoch, true, topicId);
       return false;
     }
 
     const isHidden = document.visibilityState === 'hidden';
+    const scrollableHeight = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     if (isHidden) {
       // 后台标签页受 Chrome 定时器节流影响，减少串行 wait 次数避免单篇耗时被成倍放大
-      const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-      window.scrollTo({ top: Math.round(maxScroll * 0.65), behavior: 'auto' });
+      window.scrollTo({ top: Math.round(scrollableHeight * 0.55), behavior: 'auto' });
       const actualWaitMs = computeJitteredWaitMs(state.reviewWaitMs);
       updateStatus(`后台浏览帖子 ${topicId}，停留 ${formatWaitMs(actualWaitMs)}`);
       if (!(await wait(actualWaitMs, epoch))) return false;
-      window.scrollTo({ top: maxScroll, behavior: 'auto' });
+      window.scrollTo({ top: scrollableHeight, behavior: 'auto' });
     } else {
       window.scrollTo({ top: 0, behavior: 'auto' });
-      if (!(await wait(randomInt(300, 650), epoch))) return false;
+      if (!(await wait(randomInt(250, 500), epoch))) return false;
 
-      const passes = randomInt(CONFIG.scrollPassesMin, CONFIG.scrollPassesMax);
-      for (let i = 0; i < passes; i += 1) {
-        if (!isRunActive(epoch)) return false;
-        const stepFactor = 0.65 + Math.random() * 0.3;
-        const step = Math.max(480, Math.floor(window.innerHeight * stepFactor));
-        const nextTop = Math.min(document.documentElement.scrollHeight, window.scrollY + step);
-        window.scrollTo({ top: nextTop, behavior: 'auto' });
-        const scrollPause = randomInt(CONFIG.scrollIntervalMinMs, CONFIG.scrollIntervalMaxMs);
-        if (!(await wait(scrollPause, epoch))) return false;
+      const currentScrollable = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      if (currentScrollable > 180) {
+        const estimatedPasses = Math.ceil(currentScrollable / Math.max(480, window.innerHeight * 0.78));
+        const passes = clamp(estimatedPasses, CONFIG.scrollPassesMin, CONFIG.scrollPassesMax);
+        for (let i = 1; i <= passes; i += 1) {
+          if (!isRunActive(epoch)) return false;
+          const ratio = i === passes ? 1 : clamp((i / passes) * (0.9 + Math.random() * 0.15), 0.1, 1);
+          const nextTop = Math.round(currentScrollable * ratio);
+          window.scrollTo({ top: nextTop, behavior: 'auto' });
+          const scrollPause = randomInt(CONFIG.scrollIntervalMinMs, CONFIG.scrollIntervalMaxMs);
+          if (!(await wait(scrollPause, epoch))) return false;
+        }
       }
 
       const actualWaitMs = computeJitteredWaitMs(state.reviewWaitMs);
       updateStatus(`帖子 ${topicId} 停留 ${formatWaitMs(actualWaitMs)}`);
       if (!(await wait(actualWaitMs, epoch))) return false;
     }
-    if (abortIfGateDetected()) return false;
+    if (await abortIfGateDetected(epoch)) return false;
 
     rememberVisited(topicId);
     failedTopicAttempts.delete(topicId);
@@ -681,19 +986,40 @@
     return false;
   }
 
+  function getEffectiveSpaTimeoutMs() {
+    return document.visibilityState === 'hidden'
+      ? Math.max(CONFIG.spaNavigateTimeoutMs, CONFIG.hiddenSpaNavigateTimeoutMs)
+      : CONFIG.spaNavigateTimeoutMs;
+  }
+
   async function navigateToListInSpa(targetUrl, epoch) {
-    let targetPath = '/unseen';
+    let targetPath = getActiveListPath();
     try {
       targetPath = new URL(targetUrl, location.origin).pathname;
     } catch {
-      targetPath = '/unseen';
+      targetPath = getActiveListPath();
     }
+
+    const timeoutMs = getEffectiveSpaTimeoutMs();
+    const isAtTargetList = () => (
+      location.pathname === targetPath || location.pathname.startsWith(`${targetPath}/`)
+    );
 
     const navLink = findListNavLink(targetPath);
     if (navLink) {
       try {
         navLink.click();
-        const arrived = await waitFor(() => isListPage(), CONFIG.spaNavigateTimeoutMs, epoch);
+        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
+        if (arrived) return true;
+      } catch {
+        // 回退到 router
+      }
+    }
+
+    if (lastSpaListUrl && lastSpaListUrl === targetUrl && isTopicPage() && window.history.length > 1) {
+      try {
+        window.history.back();
+        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
         if (arrived) return true;
       } catch {
         // 回退到 router
@@ -701,10 +1027,22 @@
     }
 
     try {
-      const router = pageWindow.Discourse?.__container__?.lookup?.('service:router');
+      const container = pageWindow.Discourse?.__container__;
+      const router = container?.lookup?.('service:router');
       if (router && typeof router.transitionTo === 'function') {
         router.transitionTo(targetPath);
-        const arrived = await waitFor(() => isListPage(), CONFIG.spaNavigateTimeoutMs, epoch);
+        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
+        if (arrived) return true;
+      }
+    } catch {
+      // 回退到 DiscourseURL
+    }
+
+    try {
+      const discourseUrl = pageWindow.Discourse?.URL || pageWindow.require?.('discourse/lib/url')?.default;
+      if (discourseUrl && typeof discourseUrl.routeTo === 'function') {
+        discourseUrl.routeTo(targetPath);
+        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
         if (arrived) return true;
       }
     } catch {
@@ -724,59 +1062,70 @@
 
   function handleRecoverableFailure(reason, epoch, shouldReloadOnRetry = false, failedTopicId = '') {
     if (!isRunActive(epoch)) return;
-    if (abortIfGateDetected()) return;
+    void (async () => {
+      if (await abortIfGateDetected(epoch)) return;
 
-    const targetFailedId = failedTopicId || state.pendingTopicId || getTopicId(location.href);
-    if (targetFailedId) {
-      const attempts = (failedTopicAttempts.get(targetFailedId) || 0) + 1;
-      failedTopicAttempts.set(targetFailedId, attempts);
-      if (attempts >= 2) {
-        rememberVisited(targetFailedId);
-        addLog(`帖子 ${targetFailedId} 连续失败 ${attempts} 次，已跳过`);
-      }
-    }
-    state.pendingTopicId = '';
-
-    state.consecutiveFailures += 1;
-    if (state.consecutiveFailures >= CONFIG.maxConsecutiveFailures) {
-      stop(`连续失败 ${state.consecutiveFailures} 次：${reason}`);
-      return;
-    }
-
-    const exponent = Math.max(0, state.consecutiveFailures - 1);
-    const baseDelay = Math.min(CONFIG.retryMaxDelayMs, CONFIG.retryBaseDelayMs * (2 ** exponent));
-    const delayMs = Math.min(CONFIG.retryMaxDelayMs, baseDelay + randomInt(0, 2500));
-    const waitSec = Math.round(delayMs / 1000);
-    const message = `${reason}，${waitSec} 秒后第 ${state.consecutiveFailures} 次重试`;
-    updateStatus(message);
-    addLog(message);
-    saveState();
-    syncUi();
-
-    clearRetryTimer();
-    retryDeadline = Date.now() + delayMs;
-    retryTimerId = setTimeout(() => {
-      retryTimerId = null;
-      retryDeadline = 0;
-      if (!isRunActive(epoch) || busy || navigationInFlight) return;
-      if (shouldReloadOnRetry) {
-        const target = state.listUrl || pickListUrl();
-        if (target) {
-          triggerHardNavigation(target);
-          return;
+      const targetFailedId = failedTopicId || state.pendingTopicId || getTopicId(location.href);
+      if (targetFailedId) {
+        const attempts = (failedTopicAttempts.get(targetFailedId) || 0) + 1;
+        failedTopicAttempts.set(targetFailedId, attempts);
+        if (attempts >= 2) {
+          rememberSkipped(targetFailedId);
+          addLog(`帖子 ${targetFailedId} 连续失败 ${attempts} 次，已加入跳过名单`);
         }
       }
-      void run();
-    }, delayMs);
+      state.pendingTopicId = '';
+
+      state.consecutiveFailures += 1;
+      if (state.consecutiveFailures >= CONFIG.maxConsecutiveFailures) {
+        state.consecutiveFailures = 0;
+        enterAutoCooldown(`连续失败多次（${reason}）`, CONFIG.recoveryCooldownMs, true);
+        return;
+      }
+
+      const exponent = Math.max(0, state.consecutiveFailures - 1);
+      const baseDelay = Math.min(CONFIG.retryMaxDelayMs, CONFIG.retryBaseDelayMs * (2 ** exponent));
+      const delayMs = Math.min(CONFIG.retryMaxDelayMs, baseDelay + randomInt(0, 2500));
+      const waitSec = Math.round(delayMs / 1000);
+      const message = `${reason}，${waitSec} 秒后第 ${state.consecutiveFailures} 次重试`;
+      updateStatus(message);
+      addLog(message);
+      saveState();
+      syncUi();
+
+      clearRetryTimer();
+      retryDeadline = Date.now() + delayMs;
+      retryTimerId = setTimeout(() => {
+        retryTimerId = null;
+        retryDeadline = 0;
+        if (!isRunActive(epoch) || busy || navigationInFlight) return;
+        if (shouldReloadOnRetry) {
+          const target = state.listUrl || pickListUrl();
+          if (target) {
+            triggerHardNavigation(target);
+            return;
+          }
+        }
+        void run();
+      }, delayMs);
+    })();
+  }
+
+  function getActiveListPath() {
+    if (state.listMode === 'auto') {
+      return CONFIG.autoListPaths[state.listPathIndex] || CONFIG.autoListPaths[0];
+    }
+    return state.listMode;
   }
 
   function pickListUrl() {
-    const path = CONFIG.listPaths[0] || '/unseen';
+    const path = getActiveListPath() || '/unseen';
     return new URL(path, location.origin).href;
   }
 
   function isListPage() {
-    return CONFIG.listPaths.some((path) => location.pathname === path || location.pathname.startsWith(`${path}/`));
+    const allowedPaths = state.listMode === 'auto' ? CONFIG.autoListPaths : [state.listMode];
+    return allowedPaths.some((path) => location.pathname === path || location.pathname.startsWith(`${path}/`));
   }
 
   function isTopicPage() {
@@ -784,10 +1133,15 @@
   }
 
   function collectTopicLinks() {
-    return queryTopicLinks().filter((link) => {
+    const candidates = queryTopicLinks().filter((link) => {
       const id = getTopicId(link.href);
-      return id && !visited.has(id);
+      return id && !visited.has(id) && !isTopicSkipped(id);
     });
+    const unreadPreferred = candidates.filter((link) => {
+      const row = link.closest('tr.topic-list-item, .topic-list-item');
+      return !row || !row.classList.contains('visited');
+    });
+    return unreadPreferred.length > 0 ? unreadPreferred : candidates;
   }
 
   function queryTopicLinks() {
@@ -822,19 +1176,55 @@
   }
 
   function rememberVisited(topicId) {
+    visited.delete(topicId);
     visited.add(topicId);
-    const ids = [...visited];
-    while (ids.length > CONFIG.maxVisited) ids.shift();
-    saveJson(KEY_VISITED, ids);
-    visited.clear();
-    for (const id of ids) visited.add(id);
+    while (visited.size > CONFIG.maxVisited) {
+      const oldest = visited.values().next().value;
+      visited.delete(oldest);
+    }
+    saveJson(KEY_VISITED, [...visited]);
+  }
+
+  function loadSkippedTopics() {
+    const raw = loadJson(KEY_SKIPPED, {});
+    const now = Date.now();
+    const clean = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [id, until] of Object.entries(raw)) {
+        if (typeof until === 'number' && Number.isFinite(until) && until > now) {
+          clean[id] = until;
+        }
+      }
+    }
+    return clean;
+  }
+
+  function isTopicSkipped(topicId) {
+    const until = skippedTopics[topicId];
+    if (!until) return false;
+    if (until <= Date.now()) {
+      delete skippedTopics[topicId];
+      saveJson(KEY_SKIPPED, skippedTopics);
+      return false;
+    }
+    return true;
+  }
+
+  function rememberSkipped(topicId) {
+    skippedTopics[topicId] = Date.now() + CONFIG.skippedTtlMs;
+    saveJson(KEY_SKIPPED, skippedTopics);
   }
 
   function stop(reason = '') {
     bumpRunEpoch();
+    releaseLockIfOwned();
+    standbyByLock = false;
     navigationInFlight = false;
     state.running = false;
     state.pendingTopicId = '';
+    state.cooldownUntil = 0;
+    state.cooldownReason = '';
+    state.waitingGateReason = '';
     if (reason) {
       state.lastStopReason = reason;
       state.statusText = `已停止：${reason}`;
@@ -851,12 +1241,17 @@
   function start() {
     bumpRunEpoch();
     navigationInFlight = false;
+    standbyByLock = false;
+    state.listSweepTriedCount = 0;
     state.running = true;
     state.consecutiveFailures = 0;
     state.topicsSinceRest = 0;
+    state.cooldownUntil = 0;
+    state.cooldownReason = '';
+    state.waitingGateReason = '';
     state.lastStopReason = '';
+    state.listUrl = pickListUrl();
     state.statusText = `运行中，准备开始 | 已浏览 ${state.totalViewed} 篇`;
-    if (!state.listUrl) state.listUrl = pickListUrl();
     addLog('开始自动浏览');
     saveState();
     syncUi();
@@ -866,17 +1261,40 @@
   function resetCache() {
     visited.clear();
     failedTopicAttempts.clear();
+    for (const key of Object.keys(skippedTopics)) {
+      delete skippedTopics[key];
+    }
+    state.listSweepTriedCount = 0;
     state.pendingTopicId = '';
+    state.listPathIndex = 0;
     state.listUrl = '';
     state.lastCountedTopicId = '';
     state.totalViewed = 0;
     state.consecutiveFailures = 0;
     state.spaCycles = 0;
     state.topicsSinceRest = 0;
+    state.cooldownUntil = 0;
+    state.cooldownReason = '';
+    state.waitingGateReason = '';
     state.lastStopReason = '';
     state.logs = [];
     state.statusText = '已清空浏览记录和统计';
     saveJson(KEY_VISITED, []);
+    saveJson(KEY_SKIPPED, {});
+    saveState();
+    syncUi();
+  }
+
+  function setListMode(mode) {
+    const validModes = ['auto', ...CONFIG.listPaths];
+    if (!validModes.includes(mode) || mode === state.listMode) return;
+    state.listMode = mode;
+    state.listPathIndex = 0;
+    state.listSweepTriedCount = 0;
+    state.listUrl = pickListUrl();
+    const label = mode === 'auto' ? '智能轮换' : mode;
+    updateStatus(`列表模式已切换为 ${label}`);
+    addLog(`列表模式切换：${label}`);
     saveState();
     syncUi();
   }
@@ -1118,6 +1536,7 @@
     if (totalEl) totalEl.textContent = String(state.totalViewed);
     if (visitedEl) visitedEl.textContent = String(visited.size);
     if (waitInputEl) waitInputEl.value = String(Math.round(state.reviewWaitMs / 1000));
+    if (listModeEl) listModeEl.value = state.listMode;
     if (waitHintEl) {
       waitHintEl.textContent = `当前基准 ${formatWaitMs(state.reviewWaitMs)}（实际含随机防风控浮动）`;
     }
@@ -1148,7 +1567,13 @@
     }
 
     const fallbackStatus = state.running
-      ? `运行中，等待下一篇 | 已浏览 ${state.totalViewed} 篇`
+      ? standbyByLock
+        ? '待命中：其他标签页正在执行自动浏览'
+        : state.waitingGateReason
+          ? `暂停等待：${state.waitingGateReason}`
+          : state.cooldownUntil > Date.now()
+            ? `${state.cooldownReason || '冷却等待中'}，稍后自动恢复`
+            : `运行中，等待下一篇 | 已浏览 ${state.totalViewed} 篇`
       : state.lastStopReason
         ? `已停止：${state.lastStopReason}`
         : `已暂停，随时可继续 | 已浏览 ${state.totalViewed} 篇`;
@@ -1340,12 +1765,15 @@
           gap: 10px;
           align-items: center;
         }
+        #${CONFIG.panelId} .field-row + .field-row {
+          margin-top: 8px;
+        }
         #${CONFIG.panelId} label {
           font-size: 12px;
           color: var(--panel-text);
         }
-        #${CONFIG.panelId} input[type="number"] {
-          width: 84px;
+        #${CONFIG.panelId} input[type="number"],
+        #${CONFIG.panelId} select {
           border: 1px solid var(--panel-border);
           border-radius: 6px;
           background: var(--panel-input-bg);
@@ -1353,11 +1781,20 @@
           padding: 8px 10px;
           outline: none;
         }
-        #${CONFIG.panelId} input[type="number"]:focus {
+        #${CONFIG.panelId} input[type="number"] {
+          width: 84px;
+        }
+        #${CONFIG.panelId} select {
+          max-width: 162px;
+          font-size: 12px;
+        }
+        #${CONFIG.panelId} input[type="number"]:focus,
+        #${CONFIG.panelId} select:focus {
           border-color: var(--panel-accent-strong);
           box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.14);
         }
-        #${CONFIG.panelId}[data-theme="light"] input[type="number"]:focus {
+        #${CONFIG.panelId}[data-theme="light"] input[type="number"]:focus,
+        #${CONFIG.panelId}[data-theme="light"] select:focus {
           box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.14);
         }
         #${CONFIG.panelId} .hint {
@@ -1474,10 +1911,20 @@
         </div>
         <div class="section">
           <div class="section-card">
-            <div class="section-title">停留时间设置</div>
+            <div class="section-title">自动化设置</div>
             <div class="field-row">
               <label for="ld-auto-reader-wait">每篇停留秒数</label>
               <input id="ld-auto-reader-wait" data-role="wait-input" type="number" min="${CONFIG.minReviewWaitMs / 1000}" max="${CONFIG.maxReviewWaitMs / 1000}" step="1" />
+            </div>
+            <div class="field-row">
+              <label for="ld-auto-reader-mode">列表扫描模式</label>
+              <select id="ld-auto-reader-mode" data-role="list-mode">
+                <option value="auto">智能轮换</option>
+                <option value="/unseen">仅未浏览 (/unseen)</option>
+                <option value="/new">仅新帖 (/new)</option>
+                <option value="/unread">仅未读 (/unread)</option>
+                <option value="/latest">仅最新 (/latest)</option>
+              </select>
             </div>
             <div class="hint" data-role="wait-hint"></div>
           </div>
@@ -1511,6 +1958,7 @@
     visitedEl = panel.querySelector('[data-role="visited-count"]');
     waitInputEl = panel.querySelector('[data-role="wait-input"]');
     waitHintEl = panel.querySelector('[data-role="wait-hint"]');
+    listModeEl = panel.querySelector('[data-role="list-mode"]');
     themeToggleEl = panel.querySelector('[data-role="theme"]');
     collapseToggleEl = panel.querySelector('[data-role="collapse"]');
     checkUpdateBtnEl = panel.querySelector('[data-role="check-update"]');
@@ -1568,6 +2016,12 @@
     waitInputEl.addEventListener('blur', () => {
       setReviewWaitMs(waitInputEl.value);
     });
+
+    if (listModeEl) {
+      listModeEl.addEventListener('change', () => {
+        setListMode(listModeEl.value);
+      });
+    }
 
     bindPanelDrag();
   }
