@@ -1,10 +1,18 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.2.0
-// @description  自动浏览 Linux.do 未读帖子，支持数据看板、停留时间配置、深浅色主题、面板折叠和拖拽。
+// @version      1.5.0
+// @description  自动浏览 Linux.do 未读帖子，支持版本更新检测与选择升级、话题加载失败自动重试跳过、人机认证/登录失效保护、随机防风控节拍、后台退避重试、SPA 无刷新跳转、数据看板。
 // @match        https://linux.do/*
-// @grant        none
+// @noframes
+// @updateURL    https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
+// @downloadURL  https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
+// @connect      raw.githubusercontent.com
+// @connect      github.com
+// @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
+// @grant        GM_info
+// @grant        unsafeWindow
 // ==/UserScript==
 
 (function () {
@@ -16,32 +24,97 @@
     defaultReviewWaitMs: 5000,
     minReviewWaitMs: 1000,
     maxReviewWaitMs: 60000,
-    scrollStepPx: 900,
-    scrollIntervalMs: 650,
-    scrollPasses: 4,
-    pageReadyTimeoutMs: 15000,
+    waitJitterMinRatio: 0.85,
+    waitJitterMaxRatio: 1.35,
+    scrollIntervalMinMs: 550,
+    scrollIntervalMaxMs: 1100,
+    scrollPassesMin: 3,
+    scrollPassesMax: 5,
+    preClickMinMs: 800,
+    preClickMaxMs: 2200,
+    restEveryTopics: 15,
+    restMinMs: 10000,
+    restMaxMs: 20000,
+    pageReadyTimeoutMs: 45000,
+    topicReadyTimeoutMs: 25000,
+    spaNavigateTimeoutMs: 4500,
+    emptyListRetryMinMs: 45000,
+    emptyListRetryMaxMs: 75000,
+    retryBaseDelayMs: 5000,
+    retryMaxDelayMs: 60000,
+    watchdogIntervalMs: 15000,
+    maxConsecutiveFailures: 10,
+    spaCyclesBeforeReload: 40,
     uiZIndex: 2147483647,
-    maxVisited: 250,
+    maxVisited: 500,
+    maxLogs: 8,
+    version: '1.5.0',
+    updateCheckUrls: [
+      'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
+      'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
+    ],
+    downloadUrl: 'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
+    updateCheckIntervalMs: 6 * 60 * 60 * 1000,
+    updateCheckTimeoutMs: 10000,
     panelId: 'ld-auto-reader-panel',
     panelViewportGapPx: 8,
   };
 
+  const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
   const KEY_STATE = 'ld-auto-reader-state';
   const KEY_VISITED = 'ld-auto-reader-visited';
-  const storage = createStorage();
+  const TOPIC_LINK_SELECTORS = [
+    '#topic-list a.title[href*="/t/"]',
+    '.topic-list a.title[href*="/t/"]',
+    'tr.topic-list-item a.title[href*="/t/"]',
+    'a.title.raw-link[href*="/t/"]',
+  ];
+  const TOPIC_POST_SELECTOR = '.topic-post, #post_1, .post-stream';
+  const TOPIC_ERROR_SELECTOR = '.topic-error, .not-found-topic';
+  const TOPIC_ERROR_TEXT_RE = /无法加载该话题|可能是由于连接问题|couldn't load that topic|unable to load/i;
+  const SHOW_MORE_SELECTOR = '.show-more a, .alert.alert-info a, button.show-more';
+  const CHALLENGE_SELECTORS = [
+    '#challenge-running',
+    '#challenge-form',
+    '#cf-challenge-running',
+    '.cf-browser-verification',
+    'form[action*="__cf_chl_"]',
+  ];
+  const CHALLENGE_TITLE_RE = /just a moment|attention required|checking your browser|请稍候|安全检查/i;
 
+  const storage = createStorage();
   const state = loadJson(KEY_STATE, createDefaultState());
   const visited = new Set(loadJson(KEY_VISITED, []));
+  const failedTopicAttempts = new Map();
 
   let busy = false;
+  let runEpoch = 0;
+  let retryTimerId = null;
+  let retryDeadline = 0;
+  let watchdogTimerId = null;
+  let navigationInFlight = false;
+  let lastObservedHref = location.href;
+  let checkingUpdate = false;
+  let updateFeedback = null;
+  let availableUpdate = null;
+  const activeWaitCancels = new Set();
+
   let panel;
   let statusEl;
+  let logsEl;
   let totalEl;
   let visitedEl;
   let waitInputEl;
   let waitHintEl;
   let themeToggleEl;
   let collapseToggleEl;
+  let checkUpdateBtnEl;
+  let versionLabelEl;
+  let updateBannerEl;
+  let updateTextEl;
+  let updateApplyBtnEl;
+  let updateDismissBtnEl;
   let panelBodyEl;
 
   bootstrap();
@@ -57,14 +130,24 @@
       theme: 'dark',
       collapsed: false,
       panelPosition: null,
+      consecutiveFailures: 0,
+      spaCycles: 0,
+      topicsSinceRest: 0,
+      lastUpdateCheckAt: 0,
+      ignoredUpdateVersion: '',
+      statusText: '',
+      lastStopReason: '',
+      logs: [],
     };
   }
 
   function bootstrap() {
     normalizeState();
     panel = createPanel();
+    if (!panel) return;
     cacheUiRefs();
     bindUiEvents();
+    installRouteAndLifecycleWatchers();
     applyTheme();
     applyPanelCollapsed();
     applyPanelPosition();
@@ -72,10 +155,11 @@
     window.addEventListener('resize', keepPanelInViewport);
 
     if (state.running) {
-      setTimeout(() => {
-        void run();
-      }, 800);
+      addLog('页面就绪，恢复自动浏览');
+      scheduleResume(randomInt(800, 1500));
     }
+
+    scheduleAutoUpdateCheck();
   }
 
   function normalizeState() {
@@ -98,113 +182,592 @@
         top: Math.round(state.panelPosition.top),
       };
     }
+    if (typeof state.consecutiveFailures !== 'number' || !Number.isFinite(state.consecutiveFailures)) {
+      state.consecutiveFailures = 0;
+    }
+    if (typeof state.spaCycles !== 'number' || !Number.isFinite(state.spaCycles)) {
+      state.spaCycles = 0;
+    }
+    if (typeof state.topicsSinceRest !== 'number' || !Number.isFinite(state.topicsSinceRest)) {
+      state.topicsSinceRest = 0;
+    }
+    if (typeof state.lastUpdateCheckAt !== 'number' || !Number.isFinite(state.lastUpdateCheckAt)) {
+      state.lastUpdateCheckAt = 0;
+    }
+    if (typeof state.ignoredUpdateVersion !== 'string') state.ignoredUpdateVersion = '';
+    if (typeof state.statusText !== 'string') state.statusText = '';
+    if (typeof state.lastStopReason !== 'string') state.lastStopReason = '';
+    if (!Array.isArray(state.logs)) {
+      state.logs = [];
+    } else {
+      state.logs = state.logs.filter((entry) => typeof entry === 'string').slice(-CONFIG.maxLogs);
+    }
     saveState();
+  }
+
+  function isRunActive(epoch) {
+    return state.running && epoch === runEpoch;
+  }
+
+  function bumpRunEpoch() {
+    runEpoch += 1;
+    clearRetryTimer();
+    for (const cancel of activeWaitCancels) {
+      cancel();
+    }
+    activeWaitCancels.clear();
+  }
+
+  function clearRetryTimer() {
+    if (retryTimerId !== null) {
+      clearTimeout(retryTimerId);
+      retryTimerId = null;
+    }
+    retryDeadline = 0;
+  }
+
+  function scheduleResume(delayMs) {
+    clearRetryTimer();
+    const epoch = runEpoch;
+    retryDeadline = Date.now() + delayMs;
+    retryTimerId = setTimeout(() => {
+      retryTimerId = null;
+      retryDeadline = 0;
+      if (!isRunActive(epoch) || busy || navigationInFlight) return;
+      void run();
+    }, delayMs);
+  }
+
+  function triggerHardNavigation(url) {
+    navigationInFlight = true;
+    setTimeout(() => {
+      navigationInFlight = false;
+    }, CONFIG.pageReadyTimeoutMs);
+    location.href = url;
+  }
+
+  function installRouteAndLifecycleWatchers() {
+    if (!pageWindow.__ldAutoReaderRouteHooked) {
+      pageWindow.__ldAutoReaderRouteHooked = true;
+      const wrapHistory = (methodName) => {
+        const original = pageWindow.history && pageWindow.history[methodName];
+        if (typeof original !== 'function') return;
+        pageWindow.history[methodName] = function (...args) {
+          const result = original.apply(this, args);
+          document.dispatchEvent(new Event('ld-auto-reader-route'));
+          return result;
+        };
+      };
+      wrapHistory('pushState');
+      wrapHistory('replaceState');
+      pageWindow.addEventListener('popstate', () => {
+        document.dispatchEvent(new Event('ld-auto-reader-route'));
+      });
+    }
+
+    document.addEventListener('ld-auto-reader-route', handlePossibleRouteChange);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        wakeUpIfNeeded('切回前台，恢复检查');
+      }
+    });
+    window.addEventListener('pageshow', () => {
+      wakeUpIfNeeded('页面重新激活，恢复检查');
+    });
+    window.addEventListener('online', () => {
+      wakeUpIfNeeded('网络恢复，恢复检查');
+    });
+    window.addEventListener('beforeunload', () => {
+      navigationInFlight = true;
+    });
+
+    if (watchdogTimerId === null) {
+      watchdogTimerId = setInterval(() => {
+        handlePossibleRouteChange();
+        if (state.running && !busy && !navigationInFlight && retryTimerId === null) {
+          addLog('看门狗唤醒任务');
+          void run();
+        }
+      }, CONFIG.watchdogIntervalMs);
+    }
+  }
+
+  function handlePossibleRouteChange() {
+    if (location.href === lastObservedHref) return;
+    lastObservedHref = location.href;
+    navigationInFlight = false;
+    if (state.running && !busy && retryTimerId === null) {
+      scheduleResume(350);
+    }
+  }
+
+  function wakeUpIfNeeded(reason) {
+    if (!state.running || busy || navigationInFlight) return;
+    if (retryTimerId !== null && Date.now() < retryDeadline) return;
+    addLog(reason);
+    scheduleResume(250);
+  }
+
+  function detectGateState() {
+    const hasMainContent = Boolean(
+      document.querySelector('#main-outlet, .topic-list, .topic-post, #post_1'),
+    );
+
+    if (!hasMainContent) {
+      if (CHALLENGE_TITLE_RE.test(document.title || '')) {
+        return '检测到 Cloudflare 人机验证，请手动完成后再点击开始';
+      }
+      for (const selector of CHALLENGE_SELECTORS) {
+        if (document.querySelector(selector)) {
+          return '检测到 Cloudflare 人机验证，请手动完成后再点击开始';
+        }
+      }
+      for (const frame of document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]')) {
+        const rect = frame.getBoundingClientRect();
+        if (rect.width > 50 && rect.height > 30) {
+          return '检测到可见的人机验证框，请手动完成后再点击开始';
+        }
+      }
+    }
+
+    if (location.pathname === '/login') {
+      return '检测到跳转至登录页，请重新登录后再点击开始';
+    }
+
+    const body = document.body;
+    if (
+      body
+      && body.classList
+      && body.classList.contains('anon')
+      && !document.querySelector('.current-user')
+      && hasMainContent
+    ) {
+      return '检测到当前未登录 Linux.do，请先登录后再点击开始';
+    }
+
+    if (!hasMainContent && body && /too many requests|rate limit|error 429/i.test(body.textContent || '')) {
+      return '检测到请求频率受限（429），已暂停以保护账号';
+    }
+
+    return '';
+  }
+
+  function findTopicRetryButton() {
+    const scoped = document.querySelector(
+      '.topic-error button, .topic-error .btn-primary, #main-outlet .topic-error .btn',
+    );
+    if (scoped && isVisible(scoped)) return scoped;
+    for (const btn of document.querySelectorAll('#main-outlet button, #main-outlet .btn')) {
+      if (isVisible(btn) && /^(重试|retry)$/i.test((btn.textContent || '').trim())) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function detectTopicError() {
+    if (document.querySelector(TOPIC_POST_SELECTOR)) return false;
+    if (document.querySelector(TOPIC_ERROR_SELECTOR)) return true;
+    const outlet = document.querySelector('#main-outlet');
+    if (outlet && TOPIC_ERROR_TEXT_RE.test(outlet.textContent || '')) return true;
+    return false;
+  }
+
+  function abortIfGateDetected() {
+    const gateReason = detectGateState();
+    if (!gateReason) return false;
+    stop(gateReason);
+    return true;
   }
 
   async function run() {
     if (busy || !state.running) return;
+    clearRetryTimer();
     busy = true;
+    const epoch = runEpoch;
+
     try {
-      if (isTopicPage()) {
-        await inspectCurrentTopic();
-        if (!state.running) return;
-        await goToList();
-        return;
-      }
+      while (isRunActive(epoch)) {
+        if (abortIfGateDetected()) return;
 
-      if (!isListPage()) {
-        updateStatus('当前不在列表页，准备跳转');
-        await goToList();
-        return;
-      }
+        if (isTopicPage()) {
+          const completed = await inspectCurrentTopic(epoch);
+          if (!completed || !isRunActive(epoch)) return;
 
-      await openNextTopic();
+          if (state.topicsSinceRest >= CONFIG.restEveryTopics) {
+            const restMs = randomInt(CONFIG.restMinMs, CONFIG.restMaxMs);
+            state.topicsSinceRest = 0;
+            saveState();
+            const restSec = Math.round(restMs / 1000);
+            updateStatus(`连续浏览 ${CONFIG.restEveryTopics} 篇，防风控休息 ${restSec} 秒`);
+            addLog(`防风控间歇休息 ${restSec} 秒`);
+            if (!(await wait(restMs, epoch))) return;
+          }
+
+          const returnedInSpa = await goToList(epoch);
+          if (!returnedInSpa || !isRunActive(epoch)) return;
+          continue;
+        }
+
+        if (!isListPage()) {
+          updateStatus('当前不在列表页，准备跳转');
+          const movedInSpa = await goToList(epoch);
+          if (!movedInSpa || !isRunActive(epoch)) return;
+          continue;
+        }
+
+        const navigatedInSpa = await openNextTopic(epoch);
+        if (!navigatedInSpa || !isRunActive(epoch)) return;
+      }
     } catch (error) {
-      updateStatus(`发生错误：${error.message}`);
-      stop();
+      const message = error && error.message ? error.message : String(error);
+      handleRecoverableFailure(`运行异常：${message}`, epoch);
     } finally {
       busy = false;
       syncUi();
     }
   }
 
-  async function openNextTopic() {
-    const ready = await waitFor(() => queryTopicLinks().length > 0, CONFIG.pageReadyTimeoutMs);
+  async function openNextTopic(epoch) {
+    updateStatus('等待帖子列表加载...');
+    const ready = await waitFor(
+      () => queryTopicLinks().length > 0 || Boolean(detectGateState()),
+      CONFIG.pageReadyTimeoutMs,
+      epoch,
+    );
+    if (!isRunActive(epoch)) return false;
+    if (abortIfGateDetected()) return false;
+
     if (!ready) {
-      updateStatus('没有找到帖子列表');
-      stop();
-      return;
+      handleRecoverableFailure('等待帖子列表超时', epoch, true);
+      return false;
     }
 
-    const links = collectTopicLinks();
-    const nextLink = links.find((link) => {
-      const id = getTopicId(link.href);
-      return id && !visited.has(id);
-    });
-
-    if (!nextLink) {
-      updateStatus('没有可继续浏览的新帖子');
-      stop();
-      return;
+    let links = collectTopicLinks();
+    if (links.length === 0) {
+      links = await tryLoadMoreTopics(epoch);
+      if (!isRunActive(epoch)) return false;
+      if (abortIfGateDetected()) return false;
     }
 
+    if (links.length === 0) {
+      scheduleListRefreshWait(epoch);
+      return false;
+    }
+
+    const nextLink = links[0];
     const topicId = getTopicId(nextLink.href);
     if (!topicId) {
-      updateStatus('帖子链接无效');
-      stop();
-      return;
+      handleRecoverableFailure('帖子链接无效', epoch, false);
+      return false;
     }
 
-    rememberVisited(topicId);
+    const thinkDelayMs = randomInt(CONFIG.preClickMinMs, CONFIG.preClickMaxMs);
+    updateStatus(`准备打开帖子 ${topicId}`);
+    if (!(await wait(thinkDelayMs, epoch))) return false;
+    if (abortIfGateDetected()) return false;
+
     state.pendingTopicId = topicId;
     state.listUrl = location.href;
     saveState();
     syncUi();
-    updateStatus(`准备打开帖子 ${topicId}`);
-    location.href = nextLink.href;
-  }
 
-  async function inspectCurrentTopic() {
-    const topicId = getTopicId(location.href);
-    if (state.pendingTopicId && topicId && state.pendingTopicId !== topicId) {
-      updateStatus('帖子发生变化，重新同步状态');
+    const switchedInSpa = await navigateToTopic(nextLink, topicId, epoch);
+    if (!isRunActive(epoch)) return false;
+
+    if (switchedInSpa) {
+      return true;
     }
 
-    if (topicId && state.pendingTopicId === topicId && state.lastCountedTopicId !== topicId) {
+    if (getTopicId(location.href) !== topicId) {
+      addLog(`帖子 ${topicId} 回退整页跳转`);
+      triggerHardNavigation(nextLink.href);
+    }
+    return false;
+  }
+
+  async function tryLoadMoreTopics(epoch) {
+    const showMoreBtn = document.querySelector(SHOW_MORE_SELECTOR);
+    if (showMoreBtn && isVisible(showMoreBtn)) {
+      addLog('尝试加载顶部新话题提示');
+      showMoreBtn.click();
+      await waitFor(() => collectTopicLinks().length > 0, 5000, epoch);
+      if (!isRunActive(epoch)) return [];
+      const afterBanner = collectTopicLinks();
+      if (afterBanner.length > 0) return afterBanner;
+    }
+
+    const beforeCount = queryTopicLinks().length;
+    window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
+    addLog('列表底部滚动加载更多');
+    await waitFor(
+      () => collectTopicLinks().length > 0 || queryTopicLinks().length > beforeCount,
+      6000,
+      epoch,
+    );
+    if (!isRunActive(epoch)) return [];
+    return collectTopicLinks();
+  }
+
+  function scheduleListRefreshWait(epoch) {
+    if (!isRunActive(epoch)) return;
+    const delayMs = randomInt(CONFIG.emptyListRetryMinMs, CONFIG.emptyListRetryMaxMs);
+    const waitSec = Math.round(delayMs / 1000);
+    const msg = `暂无未读新帖，${waitSec} 秒后刷新列表`;
+    updateStatus(msg);
+    addLog(msg);
+    clearRetryTimer();
+    retryDeadline = Date.now() + delayMs;
+    retryTimerId = setTimeout(() => {
+      retryTimerId = null;
+      retryDeadline = 0;
+      if (!isRunActive(epoch) || busy || navigationInFlight) return;
+      const target = state.listUrl || pickListUrl();
+      if (target) {
+        triggerHardNavigation(target);
+      } else {
+        void run();
+      }
+    }, delayMs);
+  }
+
+  async function navigateToTopic(linkEl, topicId, epoch) {
+    if (linkEl.target && linkEl.target !== '_self') {
+      return false;
+    }
+    const previousHref = location.href;
+    try {
+      linkEl.click();
+    } catch {
+      return false;
+    }
+
+    return waitFor(
+      () => getTopicId(location.href) === topicId || (location.href !== previousHref && isTopicPage()),
+      CONFIG.spaNavigateTimeoutMs,
+      epoch,
+    );
+  }
+
+  async function inspectCurrentTopic(epoch) {
+    const topicId = getTopicId(location.href);
+    if (!topicId) return false;
+
+    if (state.pendingTopicId && state.pendingTopicId !== topicId) {
+      addLog(`帖子变更：预期 ${state.pendingTopicId}，实际 ${topicId}`);
+    }
+
+    updateStatus(`等待帖子 ${topicId} 正文加载`);
+    let postReady = await waitFor(
+      () => Boolean(document.querySelector(TOPIC_POST_SELECTOR)) || detectTopicError() || Boolean(detectGateState()),
+      CONFIG.topicReadyTimeoutMs,
+      epoch,
+    );
+    if (!isRunActive(epoch)) return false;
+    if (abortIfGateDetected()) return false;
+
+    if (detectTopicError() || !postReady) {
+      const retryBtn = findTopicRetryButton();
+      if (retryBtn) {
+        const cooldownMs = randomInt(6000, 10000);
+        const cooldownSec = Math.round(cooldownMs / 1000);
+        updateStatus(`帖子 ${topicId} 加载异常，${cooldownSec} 秒后点击页面重试`);
+        addLog(`帖子 ${topicId} 加载异常，${cooldownSec} 秒后页内重试`);
+        if (!(await wait(cooldownMs, epoch))) return false;
+        if (abortIfGateDetected()) return false;
+
+        try {
+          retryBtn.click();
+        } catch {
+          // 点击失败则直接走后续回退跳过逻辑
+        }
+
+        if (!(await wait(800, epoch))) return false;
+        postReady = await waitFor(
+          () => Boolean(document.querySelector(TOPIC_POST_SELECTOR)) || detectTopicError() || Boolean(detectGateState()),
+          15000,
+          epoch,
+        );
+        if (!isRunActive(epoch)) return false;
+        if (abortIfGateDetected()) return false;
+      }
+    }
+
+    if (!postReady || detectTopicError() || !document.querySelector(TOPIC_POST_SELECTOR)) {
+      rememberVisited(topicId);
+      addLog(`帖子 ${topicId} 重试后仍无法加载，已跳过并准备返回列表`);
+      handleRecoverableFailure(`帖子 ${topicId} 无法加载`, epoch, true, topicId);
+      return false;
+    }
+
+    const isHidden = document.visibilityState === 'hidden';
+    if (isHidden) {
+      // 后台标签页受 Chrome 定时器节流影响，减少串行 wait 次数避免单篇耗时被成倍放大
+      const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      window.scrollTo({ top: Math.round(maxScroll * 0.65), behavior: 'auto' });
+      const actualWaitMs = computeJitteredWaitMs(state.reviewWaitMs);
+      updateStatus(`后台浏览帖子 ${topicId}，停留 ${formatWaitMs(actualWaitMs)}`);
+      if (!(await wait(actualWaitMs, epoch))) return false;
+      window.scrollTo({ top: maxScroll, behavior: 'auto' });
+    } else {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      if (!(await wait(randomInt(300, 650), epoch))) return false;
+
+      const passes = randomInt(CONFIG.scrollPassesMin, CONFIG.scrollPassesMax);
+      for (let i = 0; i < passes; i += 1) {
+        if (!isRunActive(epoch)) return false;
+        const stepFactor = 0.65 + Math.random() * 0.3;
+        const step = Math.max(480, Math.floor(window.innerHeight * stepFactor));
+        const nextTop = Math.min(document.documentElement.scrollHeight, window.scrollY + step);
+        window.scrollTo({ top: nextTop, behavior: 'auto' });
+        const scrollPause = randomInt(CONFIG.scrollIntervalMinMs, CONFIG.scrollIntervalMaxMs);
+        if (!(await wait(scrollPause, epoch))) return false;
+      }
+
+      const actualWaitMs = computeJitteredWaitMs(state.reviewWaitMs);
+      updateStatus(`帖子 ${topicId} 停留 ${formatWaitMs(actualWaitMs)}`);
+      if (!(await wait(actualWaitMs, epoch))) return false;
+    }
+    if (abortIfGateDetected()) return false;
+
+    rememberVisited(topicId);
+    failedTopicAttempts.delete(topicId);
+    state.consecutiveFailures = 0;
+    state.lastStopReason = '';
+
+    if (state.lastCountedTopicId !== topicId) {
       state.totalViewed += 1;
       state.lastCountedTopicId = topicId;
-      saveState();
-      syncUi();
     }
-
-    window.scrollTo({ top: 0, behavior: 'auto' });
-    await wait(450);
-
-    const passes = Math.max(1, CONFIG.scrollPasses);
-    for (let i = 0; i < passes && state.running; i += 1) {
-      const nextTop = Math.min(
-        document.documentElement.scrollHeight,
-        window.scrollY + Math.max(CONFIG.scrollStepPx, Math.floor(window.innerHeight * 0.8)),
-      );
-      window.scrollTo({ top: nextTop, behavior: 'smooth' });
-      await wait(CONFIG.scrollIntervalMs);
-    }
-
-    updateStatus(`停留 ${formatWaitMs(state.reviewWaitMs)}`);
-    await wait(state.reviewWaitMs);
+    state.spaCycles += 1;
+    state.topicsSinceRest += 1;
+    saveState();
+    syncUi();
+    return true;
   }
 
-  async function goToList() {
+  function computeJitteredWaitMs(baseWaitMs) {
+    const min = Math.max(CONFIG.minReviewWaitMs, Math.round(baseWaitMs * CONFIG.waitJitterMinRatio));
+    const max = Math.min(CONFIG.maxReviewWaitMs, Math.round(baseWaitMs * CONFIG.waitJitterMaxRatio));
+    if (max <= min) return baseWaitMs;
+    return randomInt(min, max);
+  }
+
+  async function goToList(epoch) {
     const target = state.listUrl || pickListUrl();
     if (!target) {
-      updateStatus('缺少列表地址');
-      stop();
-      return;
+      stop('缺少列表地址');
+      return false;
     }
 
     state.pendingTopicId = '';
     saveState();
-    location.href = target;
+
+    if (state.spaCycles >= CONFIG.spaCyclesBeforeReload) {
+      state.spaCycles = 0;
+      saveState();
+      addLog(`已连续无刷新浏览 ${CONFIG.spaCyclesBeforeReload} 篇，执行整页刷新释放内存`);
+      triggerHardNavigation(target);
+      return false;
+    }
+
+    const switchedInSpa = await navigateToListInSpa(target, epoch);
+    if (!isRunActive(epoch)) return false;
+    if (switchedInSpa) {
+      return true;
+    }
+
+    triggerHardNavigation(target);
+    return false;
+  }
+
+  async function navigateToListInSpa(targetUrl, epoch) {
+    let targetPath = '/unseen';
+    try {
+      targetPath = new URL(targetUrl, location.origin).pathname;
+    } catch {
+      targetPath = '/unseen';
+    }
+
+    const navLink = findListNavLink(targetPath);
+    if (navLink) {
+      try {
+        navLink.click();
+        const arrived = await waitFor(() => isListPage(), CONFIG.spaNavigateTimeoutMs, epoch);
+        if (arrived) return true;
+      } catch {
+        // 回退到 router
+      }
+    }
+
+    try {
+      const router = pageWindow.Discourse?.__container__?.lookup?.('service:router');
+      if (router && typeof router.transitionTo === 'function') {
+        router.transitionTo(targetPath);
+        const arrived = await waitFor(() => isListPage(), CONFIG.spaNavigateTimeoutMs, epoch);
+        if (arrived) return true;
+      }
+    } catch {
+      // 回退到整页跳转
+    }
+
+    return false;
+  }
+
+  function findListNavLink(targetPath) {
+    const candidates = document.querySelectorAll(`a[href="${targetPath}"], a[href^="${targetPath}?"]`);
+    for (const link of candidates) {
+      if (isVisible(link)) return link;
+    }
+    return null;
+  }
+
+  function handleRecoverableFailure(reason, epoch, shouldReloadOnRetry = false, failedTopicId = '') {
+    if (!isRunActive(epoch)) return;
+    if (abortIfGateDetected()) return;
+
+    const targetFailedId = failedTopicId || state.pendingTopicId || getTopicId(location.href);
+    if (targetFailedId) {
+      const attempts = (failedTopicAttempts.get(targetFailedId) || 0) + 1;
+      failedTopicAttempts.set(targetFailedId, attempts);
+      if (attempts >= 2) {
+        rememberVisited(targetFailedId);
+        addLog(`帖子 ${targetFailedId} 连续失败 ${attempts} 次，已跳过`);
+      }
+    }
+    state.pendingTopicId = '';
+
+    state.consecutiveFailures += 1;
+    if (state.consecutiveFailures >= CONFIG.maxConsecutiveFailures) {
+      stop(`连续失败 ${state.consecutiveFailures} 次：${reason}`);
+      return;
+    }
+
+    const exponent = Math.max(0, state.consecutiveFailures - 1);
+    const baseDelay = Math.min(CONFIG.retryMaxDelayMs, CONFIG.retryBaseDelayMs * (2 ** exponent));
+    const delayMs = Math.min(CONFIG.retryMaxDelayMs, baseDelay + randomInt(0, 2500));
+    const waitSec = Math.round(delayMs / 1000);
+    const message = `${reason}，${waitSec} 秒后第 ${state.consecutiveFailures} 次重试`;
+    updateStatus(message);
+    addLog(message);
+    saveState();
+    syncUi();
+
+    clearRetryTimer();
+    retryDeadline = Date.now() + delayMs;
+    retryTimerId = setTimeout(() => {
+      retryTimerId = null;
+      retryDeadline = 0;
+      if (!isRunActive(epoch) || busy || navigationInFlight) return;
+      if (shouldReloadOnRetry) {
+        const target = state.listUrl || pickListUrl();
+        if (target) {
+          triggerHardNavigation(target);
+          return;
+        }
+      }
+      void run();
+    }, delayMs);
   }
 
   function pickListUrl() {
@@ -228,15 +791,8 @@
   }
 
   function queryTopicLinks() {
-    const selectors = [
-      '#topic-list a.title[href*="/t/"]',
-      '.topic-list a.title[href*="/t/"]',
-      'tr.topic-list-item a.title[href*="/t/"]',
-      'a.title.raw-link[href*="/t/"]',
-    ];
-
     const unique = new Map();
-    for (const selector of selectors) {
+    for (const selector of TOPIC_LINK_SELECTORS) {
       for (const link of document.querySelectorAll(selector)) {
         if (!isVisible(link)) continue;
         const id = getTopicId(link.href);
@@ -245,7 +801,6 @@
       }
       if (unique.size > 0) break;
     }
-
     return [...unique.values()];
   }
 
@@ -275,16 +830,34 @@
     for (const id of ids) visited.add(id);
   }
 
-  function stop() {
+  function stop(reason = '') {
+    bumpRunEpoch();
+    navigationInFlight = false;
     state.running = false;
     state.pendingTopicId = '';
+    if (reason) {
+      state.lastStopReason = reason;
+      state.statusText = `已停止：${reason}`;
+      addLog(`停止：${reason}`);
+    } else {
+      state.lastStopReason = '';
+      state.statusText = `已暂停，随时可继续 | 已浏览 ${state.totalViewed} 篇`;
+      addLog('手动暂停');
+    }
     saveState();
     syncUi();
   }
 
   function start() {
+    bumpRunEpoch();
+    navigationInFlight = false;
     state.running = true;
+    state.consecutiveFailures = 0;
+    state.topicsSinceRest = 0;
+    state.lastStopReason = '';
+    state.statusText = `运行中，准备开始 | 已浏览 ${state.totalViewed} 篇`;
     if (!state.listUrl) state.listUrl = pickListUrl();
+    addLog('开始自动浏览');
     saveState();
     syncUi();
     void run();
@@ -292,14 +865,20 @@
 
   function resetCache() {
     visited.clear();
+    failedTopicAttempts.clear();
     state.pendingTopicId = '';
     state.listUrl = '';
     state.lastCountedTopicId = '';
     state.totalViewed = 0;
+    state.consecutiveFailures = 0;
+    state.spaCycles = 0;
+    state.topicsSinceRest = 0;
+    state.lastStopReason = '';
+    state.logs = [];
+    state.statusText = '已清空浏览记录和统计';
     saveJson(KEY_VISITED, []);
     saveState();
     syncUi();
-    updateStatus('已清空浏览记录和统计');
   }
 
   function setReviewWaitMs(rawValue) {
@@ -307,10 +886,11 @@
     const nextValue = Number.isFinite(parsedSeconds)
       ? clamp(parsedSeconds * 1000, CONFIG.minReviewWaitMs, CONFIG.maxReviewWaitMs)
       : state.reviewWaitMs;
+    if (nextValue === state.reviewWaitMs) return;
     state.reviewWaitMs = nextValue;
+    updateStatus(`停留时间已设置为 ${formatWaitMs(nextValue)}`);
     saveState();
     syncUi();
-    updateStatus(`停留时间已设置为 ${formatWaitMs(nextValue)}`);
   }
 
   function toggleTheme() {
@@ -318,6 +898,216 @@
     saveState();
     applyTheme();
     syncUi();
+  }
+
+  function getCurrentVersion() {
+    if (typeof GM_info !== 'undefined' && GM_info?.script?.version) {
+      return String(GM_info.script.version).trim();
+    }
+    return CONFIG.version;
+  }
+
+  function parseUserscriptMeta(sourceText) {
+    if (typeof sourceText !== 'string') return null;
+    const blockMatch = sourceText.match(/\/\/\s*==UserScript==([\s\S]*?)\/\/\s*==\/UserScript==/);
+    if (!blockMatch) return null;
+
+    const meta = { version: '', description: '' };
+    for (const line of blockMatch[1].split(/\r?\n/)) {
+      const verMatch = line.match(/^\s*\/\/\s*@version\s+(.+?)\s*$/);
+      if (verMatch && !meta.version) {
+        meta.version = verMatch[1].trim();
+        continue;
+      }
+      const descMatch = line.match(/^\s*\/\/\s*@description\s+(.+?)\s*$/);
+      if (descMatch && !meta.description) {
+        meta.description = descMatch[1].trim();
+      }
+    }
+    return meta.version ? meta : null;
+  }
+
+  function compareVersions(a, b) {
+    const normalize = (v) => String(v || '')
+      .replace(/^v/i, '')
+      .split('.')
+      .map((part) => {
+        const num = Number.parseInt(part, 10);
+        return Number.isFinite(num) ? num : 0;
+      });
+    const partsA = normalize(a);
+    const partsB = normalize(b);
+    const len = Math.max(partsA.length, partsB.length);
+    for (let i = 0; i < len; i += 1) {
+      const numA = partsA[i] || 0;
+      const numB = partsB[i] || 0;
+      if (numA > numB) return 1;
+      if (numA < numB) return -1;
+    }
+    return 0;
+  }
+
+  function fetchRemoteText(url, timeoutMs) {
+    if (typeof GM_xmlhttpRequest === 'function') {
+      return new Promise((resolve, reject) => {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url,
+          timeout: timeoutMs,
+          headers: { 'Cache-Control': 'no-cache' },
+          onload(res) {
+            if (res.status >= 200 && res.status < 300 && typeof res.responseText === 'string') {
+              resolve(res.responseText);
+            } else {
+              reject(new Error(`HTTP ${res.status || '错误'}`));
+            }
+          },
+          onerror() {
+            reject(new Error('网络请求失败'));
+          },
+          ontimeout() {
+            reject(new Error('请求超时'));
+          },
+        });
+      });
+    }
+
+    if (typeof fetch === 'function') {
+      return fetch(url, { cache: 'no-store' }).then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.text();
+      });
+    }
+
+    return Promise.reject(new Error('当前环境不支持网络请求'));
+  }
+
+  async function fetchLatestRemoteMeta() {
+    let lastError = null;
+    for (const baseUrl of CONFIG.updateCheckUrls) {
+      const separator = baseUrl.includes('?') ? '&' : '?';
+      const url = `${baseUrl}${separator}t=${Date.now()}`;
+      try {
+        const text = await fetchRemoteText(url, CONFIG.updateCheckTimeoutMs);
+        const meta = parseUserscriptMeta(text);
+        if (meta && meta.version) return meta;
+        lastError = new Error('未识别到远程脚本版本号');
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error('检查更新失败');
+  }
+
+  function scheduleAutoUpdateCheck() {
+    const elapsed = Date.now() - state.lastUpdateCheckAt;
+    if (elapsed < CONFIG.updateCheckIntervalMs) return;
+    setTimeout(() => {
+      void checkForUpdates({ manual: false });
+    }, 3500);
+  }
+
+  async function checkForUpdates({ manual = false } = {}) {
+    if (checkingUpdate) return;
+    checkingUpdate = true;
+    if (manual) {
+      updateFeedback = { kind: 'info', text: '正在检查更新...' };
+      syncUi();
+    }
+
+    try {
+      const currentVersion = getCurrentVersion();
+      const remoteMeta = await fetchLatestRemoteMeta();
+      state.lastUpdateCheckAt = Date.now();
+      saveState();
+
+      const cmp = compareVersions(remoteMeta.version, currentVersion);
+      if (cmp > 0) {
+        availableUpdate = {
+          version: remoteMeta.version,
+          currentVersion,
+          description: remoteMeta.description,
+        };
+        if (manual || state.ignoredUpdateVersion !== remoteMeta.version) {
+          updateFeedback = {
+            kind: 'available',
+            text: `发现新版本 v${remoteMeta.version}（当前 v${currentVersion}），是否立即更新？`,
+          };
+          addLog(`发现新版本 v${remoteMeta.version}`);
+        } else {
+          updateFeedback = null;
+        }
+      } else {
+        availableUpdate = null;
+        if (manual) {
+          const text = cmp === 0
+            ? `当前已是最新版本 v${currentVersion}`
+            : `当前版本 v${currentVersion}（远程 v${remoteMeta.version}）`;
+          updateFeedback = { kind: 'latest', text };
+          addLog(text);
+        } else {
+          updateFeedback = null;
+        }
+      }
+    } catch (error) {
+      if (manual) {
+        const reason = error && error.message ? error.message : '网络异常';
+        updateFeedback = { kind: 'error', text: `检查更新失败：${reason}` };
+        addLog(`检查更新失败：${reason}`);
+      }
+    } finally {
+      checkingUpdate = false;
+      syncUi();
+    }
+  }
+
+  function applyUpdate() {
+    if (!availableUpdate) return;
+    const targetUrl = CONFIG.downloadUrl;
+    if (typeof GM_openInTab === 'function') {
+      GM_openInTab(targetUrl, { active: true, insert: true });
+    } else {
+      window.open(targetUrl, '_blank', 'noopener');
+    }
+    addLog(`已打开 v${availableUpdate.version} 安装页`);
+    updateFeedback = {
+      kind: 'info',
+      text: `已打开 v${availableUpdate.version} 更新页，请在脚本管理器中确认安装后刷新页面`,
+    };
+    syncUi();
+  }
+
+  function dismissUpdate() {
+    if (availableUpdate) {
+      state.ignoredUpdateVersion = availableUpdate.version;
+      saveState();
+      addLog(`暂缓更新至 v${availableUpdate.version}`);
+    }
+    updateFeedback = null;
+    syncUi();
+  }
+
+  function addLog(message) {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    const entry = `${hh}:${mm}:${ss} ${message}`;
+    state.logs.push(entry);
+    while (state.logs.length > CONFIG.maxLogs) {
+      state.logs.shift();
+    }
+    saveState();
+    renderLogs();
+  }
+
+  function renderLogs() {
+    if (!logsEl) return;
+    if (!state.logs || state.logs.length === 0) {
+      logsEl.textContent = '暂无运行日志';
+      return;
+    }
+    logsEl.textContent = state.logs.slice(-4).join('\n');
   }
 
   function syncUi() {
@@ -328,25 +1118,54 @@
     if (totalEl) totalEl.textContent = String(state.totalViewed);
     if (visitedEl) visitedEl.textContent = String(visited.size);
     if (waitInputEl) waitInputEl.value = String(Math.round(state.reviewWaitMs / 1000));
-    if (waitHintEl) waitHintEl.textContent = `当前停留 ${formatWaitMs(state.reviewWaitMs)}`;
+    if (waitHintEl) {
+      waitHintEl.textContent = `当前基准 ${formatWaitMs(state.reviewWaitMs)}（实际含随机防风控浮动）`;
+    }
     if (themeToggleEl) themeToggleEl.textContent = state.theme === 'dark' ? '切到浅色' : '切到深色';
     if (collapseToggleEl) {
       collapseToggleEl.textContent = state.collapsed ? '展开' : '折叠';
       collapseToggleEl.setAttribute('aria-expanded', String(!state.collapsed));
     }
+    if (versionLabelEl) {
+      versionLabelEl.textContent = `当前版本 v${getCurrentVersion()}`;
+    }
+    if (checkUpdateBtnEl) {
+      checkUpdateBtnEl.disabled = checkingUpdate;
+      checkUpdateBtnEl.textContent = checkingUpdate ? '检测中...' : '检查更新';
+    }
+    if (updateBannerEl && updateTextEl) {
+      const showBanner = Boolean(updateFeedback && updateFeedback.text);
+      updateBannerEl.hidden = !showBanner;
+      if (showBanner) {
+        updateTextEl.textContent = updateFeedback.text;
+        const showChoices = updateFeedback.kind === 'available' && Boolean(availableUpdate);
+        if (updateApplyBtnEl) updateApplyBtnEl.hidden = !showChoices;
+        if (updateDismissBtnEl) {
+          updateDismissBtnEl.hidden = !showChoices && updateFeedback.kind === 'info';
+          updateDismissBtnEl.textContent = showChoices ? '暂不更新' : '关闭';
+        }
+      }
+    }
 
-    updateStatus(
-      state.running
-        ? `运行中，等待下一篇 | 已浏览 ${state.totalViewed} 篇`
-        : `已暂停，随时可继续 | 已浏览 ${state.totalViewed} 篇`,
-    );
+    const fallbackStatus = state.running
+      ? `运行中，等待下一篇 | 已浏览 ${state.totalViewed} 篇`
+      : state.lastStopReason
+        ? `已停止：${state.lastStopReason}`
+        : `已暂停，随时可继续 | 已浏览 ${state.totalViewed} 篇`;
+    if (statusEl) {
+      statusEl.textContent = state.statusText || fallbackStatus;
+    }
+    renderLogs();
   }
 
   function updateStatus(text) {
+    state.statusText = text;
     if (statusEl) statusEl.textContent = text;
   }
 
   function createPanel() {
+    if (document.getElementById(CONFIG.panelId)) return null;
+
     const wrap = document.createElement('div');
     wrap.id = CONFIG.panelId;
     wrap.setAttribute('data-theme', state.theme);
@@ -502,7 +1321,17 @@
           margin-bottom: 8px;
         }
         #${CONFIG.panelId} .status {
-          min-height: 40px;
+          min-height: 34px;
+          word-break: break-word;
+        }
+        #${CONFIG.panelId} .log-list {
+          margin-top: 8px;
+          padding-top: 8px;
+          border-top: 1px solid var(--panel-border);
+          font-size: 11px;
+          line-height: 1.45;
+          color: var(--panel-muted);
+          white-space: pre-line;
           word-break: break-word;
         }
         #${CONFIG.panelId} .field-row {
@@ -540,7 +1369,63 @@
           display: grid;
           grid-template-columns: repeat(2, minmax(0, 1fr));
           gap: 10px;
+          padding: 0 14px 10px;
+        }
+        #${CONFIG.panelId} .update-banner {
+          margin: 0 14px 12px;
+          padding: 10px 12px;
+          border-radius: 6px;
+          background: var(--panel-bg-soft);
+          border: 1px solid var(--panel-accent-strong);
+        }
+        #${CONFIG.panelId} .update-text {
+          font-size: 12px;
+          line-height: 1.45;
+          word-break: break-word;
+        }
+        #${CONFIG.panelId} .update-actions {
+          display: flex;
+          gap: 8px;
+          margin-top: 8px;
+        }
+        #${CONFIG.panelId} .update-btn {
+          flex: 1;
+          border: 1px solid var(--panel-border);
+          border-radius: 6px;
+          padding: 6px 10px;
+          cursor: pointer;
+          font-size: 12px;
+          font-weight: 600;
+          background: var(--panel-bg);
+          color: var(--panel-text);
+        }
+        #${CONFIG.panelId} .update-btn.primary {
+          border: 0;
+          background: linear-gradient(135deg, var(--panel-accent), var(--panel-accent-strong));
+          color: var(--panel-button-text);
+        }
+        #${CONFIG.panelId} .footer-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
           padding: 0 14px 14px;
+          font-size: 11px;
+          color: var(--panel-muted);
+        }
+        #${CONFIG.panelId} .link-btn {
+          border: 1px solid var(--panel-border);
+          background: var(--panel-bg-soft);
+          color: var(--panel-text);
+          border-radius: 6px;
+          padding: 4px 8px;
+          cursor: pointer;
+          font-size: 11px;
+          white-space: nowrap;
+        }
+        #${CONFIG.panelId} .link-btn:disabled {
+          opacity: 0.6;
+          cursor: wait;
         }
         #${CONFIG.panelId} .action-btn {
           border: 0;
@@ -584,6 +1469,7 @@
           <div class="section-card">
             <div class="section-title">运行状态</div>
             <div class="status" data-role="status">空闲</div>
+            <div class="log-list" data-role="logs">暂无运行日志</div>
           </div>
         </div>
         <div class="section">
@@ -596,9 +1482,20 @@
             <div class="hint" data-role="wait-hint"></div>
           </div>
         </div>
+        <div class="update-banner" data-role="update-banner" hidden>
+          <div class="update-text" data-role="update-text"></div>
+          <div class="update-actions">
+            <button class="update-btn primary" data-role="update-apply" type="button">立即更新</button>
+            <button class="update-btn" data-role="update-dismiss" type="button">暂不更新</button>
+          </div>
+        </div>
         <div class="actions">
           <button class="action-btn primary" data-role="toggle" type="button">开始</button>
           <button class="action-btn secondary" data-role="reset" type="button">重置</button>
+        </div>
+        <div class="footer-bar">
+          <span data-role="version-label">当前版本 v${CONFIG.version}</span>
+          <button class="link-btn" data-role="check-update" type="button">检查更新</button>
         </div>
       </div>
     `;
@@ -609,12 +1506,19 @@
 
   function cacheUiRefs() {
     statusEl = panel.querySelector('[data-role="status"]');
+    logsEl = panel.querySelector('[data-role="logs"]');
     totalEl = panel.querySelector('[data-role="total-viewed"]');
     visitedEl = panel.querySelector('[data-role="visited-count"]');
     waitInputEl = panel.querySelector('[data-role="wait-input"]');
     waitHintEl = panel.querySelector('[data-role="wait-hint"]');
     themeToggleEl = panel.querySelector('[data-role="theme"]');
     collapseToggleEl = panel.querySelector('[data-role="collapse"]');
+    checkUpdateBtnEl = panel.querySelector('[data-role="check-update"]');
+    versionLabelEl = panel.querySelector('[data-role="version-label"]');
+    updateBannerEl = panel.querySelector('[data-role="update-banner"]');
+    updateTextEl = panel.querySelector('[data-role="update-text"]');
+    updateApplyBtnEl = panel.querySelector('[data-role="update-apply"]');
+    updateDismissBtnEl = panel.querySelector('[data-role="update-dismiss"]');
     panelBodyEl = panel.querySelector('[data-role="panel-body"]');
   }
 
@@ -638,6 +1542,24 @@
     collapseToggleEl.addEventListener('click', () => {
       togglePanelCollapsed();
     });
+
+    if (checkUpdateBtnEl) {
+      checkUpdateBtnEl.addEventListener('click', () => {
+        void checkForUpdates({ manual: true });
+      });
+    }
+
+    if (updateApplyBtnEl) {
+      updateApplyBtnEl.addEventListener('click', () => {
+        applyUpdate();
+      });
+    }
+
+    if (updateDismissBtnEl) {
+      updateDismissBtnEl.addEventListener('click', () => {
+        dismissUpdate();
+      });
+    }
 
     waitInputEl.addEventListener('change', () => {
       setReviewWaitMs(waitInputEl.value);
@@ -784,6 +1706,13 @@
     return `${Math.round(ms / 1000)} 秒`;
   }
 
+  function randomInt(min, max) {
+    const low = Math.ceil(min);
+    const high = Math.floor(max);
+    if (high <= low) return low;
+    return Math.floor(Math.random() * (high - low + 1)) + low;
+  }
+
   function clamp(value, min, max) {
     return Math.min(Math.max(value, min), max);
   }
@@ -833,16 +1762,77 @@
     };
   }
 
-  function wait(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  function wait(ms, epoch = runEpoch) {
+    if (!isRunActive(epoch)) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timerId);
+        activeWaitCancels.delete(onCancel);
+        resolve(ok);
+      };
+      const onCancel = () => finish(false);
+
+      activeWaitCancels.add(onCancel);
+      const timerId = setTimeout(() => finish(isRunActive(epoch)), ms);
+    });
   }
 
-  async function waitFor(predicate, timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (predicate()) return true;
-      await wait(250);
+  function waitFor(predicate, timeoutMs, epoch = runEpoch) {
+    try {
+      if (predicate()) return Promise.resolve(true);
+    } catch {
+      // 忽略瞬时 DOM 检查异常
     }
-    return false;
+    if (!isRunActive(epoch)) return Promise.resolve(false);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let observer = null;
+      let pollId = null;
+      let timeoutId = null;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (observer) observer.disconnect();
+        document.removeEventListener('ld-auto-reader-route', check);
+        if (pollId !== null) clearInterval(pollId);
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        activeWaitCancels.delete(onCancel);
+        resolve(result);
+      };
+      const onCancel = () => finish(false);
+
+      const check = () => {
+        if (!isRunActive(epoch)) {
+          finish(false);
+          return false;
+        }
+        try {
+          if (predicate()) {
+            finish(true);
+            return true;
+          }
+        } catch {
+          // 忽略瞬时 DOM 检查异常
+        }
+        return false;
+      };
+
+      activeWaitCancels.add(onCancel);
+      document.addEventListener('ld-auto-reader-route', check);
+      if (typeof MutationObserver === 'function' && document.documentElement) {
+        observer = new MutationObserver(check);
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+      }
+
+      pollId = setInterval(check, 500);
+      timeoutId = setTimeout(() => {
+        if (!check()) finish(false);
+      }, timeoutMs);
+    });
   }
 })();
