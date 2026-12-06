@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.7.0
-// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
+// @version      1.8.0
+// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
+// @run-at       document-start
+// @sandbox      raw
 // @updateURL    https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
 // @downloadURL  https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
 // @connect      raw.githubusercontent.com
@@ -50,9 +52,12 @@
     recoveryCooldownMs: 180000,
     gateConfirmMs: 2500,
     gatePollIntervalMs: 5000,
-    gateAutoClickMaxRounds: 8,
+    gateAutoClickMaxRounds: 12,
     gateAutoClickRoundIntervalMs: 2500,
-    frameClickMinIntervalMs: 1200,
+    frameHelloIntervalMs: 2000,
+    frameAuthTtlMs: 15000,
+    frameClickRetryMs: 2500,
+    frameClickMaxPerInput: 3,
     watchdogIntervalMs: 15000,
     lockTtlMs: 25000,
     maxConsecutiveFailures: 10,
@@ -61,7 +66,7 @@
     maxVisited: 800,
     skippedTtlMs: 12 * 60 * 60 * 1000,
     maxLogs: 8,
-    version: '1.7.0',
+    version: '1.8.0',
     updateCheckUrls: [
       'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
       'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
@@ -98,14 +103,6 @@
     'form[action*="__cf_chl_"]',
   ];
   const CHALLENGE_TITLE_RE = /just a moment|attention required|checking your browser|请稍候|安全检查/i;
-  const CHALLENGE_FRAME_SELECTORS = [
-    'iframe[src*="challenges.cloudflare.com"]',
-    'iframe[src*="cdn-cgi/challenge-platform"]',
-    'iframe[src*="cf-chl"]',
-    'iframe#cf-challenge-iframe',
-    'iframe[title*="Cloudflare"]',
-  ];
-  const CHALLENGE_TEXT_RE = /verify you are human|确认你是人类|验证你是人类|验证您是真人|are you human/i;
 
   const storage = createStorage();
   const state = loadJson(KEY_STATE, createDefaultState());
@@ -133,7 +130,21 @@
   let frameStatusLogged = false;
   let frameCheckedLogged = false;
   let frameHelperStarted = false;
-  let frameHelperLastClickAt = 0;
+  let frameTrustedPatchInstalled = false;
+  let frameTrustedPatchEffective = false;
+  let frameShadowPatchInstalled = false;
+  let frameShadowPatchEffective = false;
+  let frameAuthorizedUntil = 0;
+  let frameAuthorizedAt = 0;
+  let frameParentOrigin = '';
+  let frameSpoofTrusted = false;
+  let frameHelloTimerId = null;
+  let frameNoWidgetLogged = false;
+  let topMessageListenerInstalled = false;
+  let challengeFrameHelloLogged = false;
+  const frameShadowRoots = [];
+  const frameClickRecords = new WeakMap();
+  const challengeFrameSources = new Map();
   const activeWaitCancels = new Set();
 
   let panel;
@@ -192,10 +203,23 @@
       isSubFrame = true;
     }
 
-    if (isSubFrame || location.hostname !== 'linux.do') {
+    if (location.hostname === 'challenges.cloudflare.com') {
       if (isSubFrame) {
         startFrameChallengeHelper();
       }
+      return;
+    }
+
+    if (location.hostname !== 'linux.do' || isSubFrame) return;
+
+    if (!topMessageListenerInstalled) {
+      topMessageListenerInstalled = true;
+      pageWindow.addEventListener('message', handleChallengeFrameMessage);
+    }
+
+    // document-start 时 DOM 尚未就绪，等 DOMContentLoaded 后再建看板
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
       return;
     }
 
@@ -205,7 +229,6 @@
     cacheUiRefs();
     bindUiEvents();
     installRouteAndLifecycleWatchers();
-    pageWindow.addEventListener('message', handleChallengeFrameStatusMessage);
     applyTheme();
     applyPanelCollapsed();
     applyPanelPosition();
@@ -675,40 +698,78 @@
     }
   }
 
-  function findChallengeFrames() {
-    const frames = [];
-    for (const selector of CHALLENGE_FRAME_SELECTORS) {
-      for (const frame of document.querySelectorAll(selector)) {
-        if (!frame || frame.tagName !== 'IFRAME') continue;
-        if (!isVisible(frame)) continue;
-        const rect = frame.getBoundingClientRect();
-        if (rect.width < 40 || rect.height < 20) continue;
-        if (!frames.includes(frame)) {
-          frames.push(frame);
-        }
+  function pruneChallengeFrameSources() {
+    const now = Date.now();
+    for (const [source, meta] of challengeFrameSources) {
+      if (now - meta.lastSeen > 30000) {
+        challengeFrameSources.delete(source);
       }
     }
-    return frames;
+  }
+
+  function postChallengeClickAuth(source, origin) {
+    try {
+      source.postMessage(
+        { __ldAutoReader: 'click-challenge', version: CONFIG.version },
+        origin || '*',
+      );
+    } catch {
+      // 框架可能已卸载
+    }
   }
 
   function requestChallengeFrameClick() {
-    const frames = findChallengeFrames();
+    pruneChallengeFrameSources();
     let sent = 0;
-    for (const frame of frames) {
-      try {
-        const frameUrl = frame.src ? new URL(frame.src, location.href) : null;
-        if (!frameUrl || (frameUrl.protocol !== 'https:' && frameUrl.protocol !== 'http:')) continue;
-        if (!frame.contentWindow) continue;
-        frame.contentWindow.postMessage(
-          { __ldAutoReader: 'click-challenge', version: CONFIG.version },
-          frameUrl.origin,
-        );
-        sent += 1;
-      } catch {
-        // 忽略跨域、框架已卸载等瞬时错误
-      }
+    for (const [source, meta] of challengeFrameSources) {
+      postChallengeClickAuth(source, meta.origin);
+      sent += 1;
     }
     return sent;
+  }
+
+  function handleChallengeFrameMessage(event) {
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (getOriginHostname(event.origin) !== 'challenges.cloudflare.com') return;
+
+    if (data.__ldAutoReader === 'challenge-frame-hello') {
+      const source = event.source;
+      if (!source) return;
+      challengeFrameSources.set(source, { origin: event.origin, lastSeen: Date.now() });
+      if (!challengeFrameHelloLogged) {
+        challengeFrameHelloLogged = true;
+        const sandbox = data.sandbox ? `，沙箱：${data.sandbox}` : '';
+        const patch = data.patched === false ? '，事件钩子未生效（可能被脚本管理器沙箱隔离）' : '';
+        addLog(`已连接 Cloudflare 验证框架${sandbox}${patch}`);
+      }
+      if (state.waitingGateReason) {
+        postChallengeClickAuth(source, event.origin);
+      }
+      return;
+    }
+
+    if (data.__ldAutoReader !== 'challenge-frame-status') return;
+
+    const status = String(data.status || '');
+    if (status === 'clicked') {
+      if (!frameStatusLogged) {
+        frameStatusLogged = true;
+        addLog('已在 Cloudflare 验证框架内自动点击人机验证');
+      }
+      return;
+    }
+    if (status === 'checked') {
+      if (!frameCheckedLogged) {
+        frameCheckedLogged = true;
+        addLog('验证框架报告已通过验证，等待页面自动恢复');
+      }
+      return;
+    }
+    if (status === 'no-widget' && !gateAutoClickNoFrameLogged) {
+      gateAutoClickNoFrameLogged = true;
+      addLog('验证框架内未找到复选框，请手动完成验证');
+    }
   }
 
   function startGateAutoClick() {
@@ -743,7 +804,7 @@
       }
     } else if (!gateAutoClickNoFrameLogged) {
       gateAutoClickNoFrameLogged = true;
-      addLog('暂未发现可自动点击的 Cloudflare 验证框架，将继续尝试');
+      addLog('等待 Cloudflare 验证框架上报，暂未收到可授权框架');
     }
   }
 
@@ -760,37 +821,241 @@
     }
   }
 
-  function handleChallengeFrameStatusMessage(event) {
-    const data = event.data;
-    if (!data || typeof data !== 'object' || data.__ldAutoReader !== 'challenge-frame-status') return;
-    if (getOriginHostname(event.origin) !== 'challenges.cloudflare.com') return;
-
-    const status = String(data.status || '');
-    if (status === 'clicked') {
-      if (!frameStatusLogged) {
-        frameStatusLogged = true;
-        addLog('已在 Cloudflare 验证框架内自动点击人机验证');
-      }
-      return;
+  function startFrameChallengeHelper() {
+    if (frameHelperStarted) return;
+    frameHelperStarted = true;
+    try {
+      installTrustedEventPatch();
+    } catch {
+      // 补丁失败时仍保持框架上报，便于看板诊断
     }
-    if (status === 'checked') {
-      if (!frameCheckedLogged) {
-        frameCheckedLogged = true;
-        addLog('验证框架报告已通过验证，等待页面自动恢复');
-      }
-      return;
+    try {
+      installAttachShadowPatch();
+    } catch {
+      // 补丁失败时仍保持框架上报，便于看板诊断
     }
-    if (status === 'no-widget' && !gateAutoClickNoFrameLogged) {
-      gateAutoClickNoFrameLogged = true;
-      addLog('验证框架内未找到可点击的验证控件，请手动完成验证');
+    pageWindow.addEventListener('message', handleChallengeFrameAuthMessage);
+    sendChallengeFrameHello();
+    frameHelloTimerId = setInterval(sendChallengeFrameHello, CONFIG.frameHelloIntervalMs);
+    try {
+      const observer = new pageWindow.MutationObserver(() => {
+        tryClickChallengeCheckbox();
+      });
+      observer.observe(pageWindow.document, { childList: true, subtree: true });
+    } catch {
+      // 忽略观察失败
     }
   }
 
-  function startFrameChallengeHelper() {
-    if (frameHelperStarted) return;
-    if (location.hostname !== 'challenges.cloudflare.com') return;
-    frameHelperStarted = true;
-    pageWindow.addEventListener('message', handleChallengeFrameAuthMessage);
+  function sendChallengeFrameHello() {
+    try {
+      // 使用 * 是因为顶层页面可能带端口；消息不含敏感信息，授权仍校验来源
+      pageWindow.parent.postMessage(
+        {
+          __ldAutoReader: 'challenge-frame-hello',
+          version: CONFIG.version,
+          sandbox: getFrameSandboxMode(),
+          patched: frameTrustedPatchEffective && frameShadowPatchEffective,
+        },
+        '*',
+      );
+    } catch {
+      // 父页面不存在
+    }
+  }
+
+  function getFrameSandboxMode() {
+    try {
+      if (typeof GM_info !== 'undefined' && GM_info.sandboxMode) {
+        return String(GM_info.sandboxMode);
+      }
+    } catch {
+      // 忽略
+    }
+    return '';
+  }
+
+  function installTrustedEventPatch() {
+    if (frameTrustedPatchInstalled) return;
+    if (!pageWindow.EventTarget || !pageWindow.EventTarget.prototype) return;
+    const ProxyCtor = pageWindow.Proxy || Proxy;
+    if (typeof ProxyCtor !== 'function') return;
+    const proto = pageWindow.EventTarget.prototype;
+    const originalAdd = proto.addEventListener;
+    if (typeof originalAdd !== 'function') return;
+
+    proto.addEventListener = new ProxyCtor(originalAdd, {
+      apply(target, thisArg, args) {
+        const listener = args[1];
+        if (typeof listener === 'function') {
+          args[1] = new ProxyCtor(listener, {
+            apply(fn, that, handlerArgs) {
+              if (frameSpoofTrusted && handlerArgs.length > 0 && handlerArgs[0]) {
+                handlerArgs[0] = wrapTrustedEvent(handlerArgs[0]);
+              }
+              return Reflect.apply(fn, that, handlerArgs);
+            },
+          });
+        }
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
+    frameTrustedPatchInstalled = true;
+
+    // 探测监听器补丁是否真正作用于页面 realm
+    try {
+      let probeTrusted = false;
+      const probe = pageWindow.document.createElement('div');
+      probe.addEventListener('ld-auto-reader-probe', (event) => {
+        probeTrusted = event.isTrusted === true;
+      });
+      frameSpoofTrusted = true;
+      try {
+        probe.dispatchEvent(new pageWindow.Event('ld-auto-reader-probe'));
+      } finally {
+        frameSpoofTrusted = false;
+      }
+      frameTrustedPatchEffective = probeTrusted;
+    } catch {
+      frameTrustedPatchEffective = false;
+    }
+  }
+
+  function wrapTrustedEvent(event) {
+    const ProxyCtor = pageWindow.Proxy || Proxy;
+    if (typeof ProxyCtor !== 'function') return event;
+    try {
+      return new ProxyCtor(event, {
+        get(target, prop) {
+          if (prop === 'isTrusted') return true;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+        set(target, prop, value) {
+          return Reflect.set(target, prop, value, target);
+        },
+        getPrototypeOf(target) {
+          return Reflect.getPrototypeOf(target);
+        },
+      });
+    } catch {
+      return event;
+    }
+  }
+
+  function installAttachShadowPatch() {
+    if (frameShadowPatchInstalled) return;
+    if (!pageWindow.Element || !pageWindow.Element.prototype) return;
+    const ProxyCtor = pageWindow.Proxy || Proxy;
+    if (typeof ProxyCtor !== 'function') return;
+    const proto = pageWindow.Element.prototype;
+    const originalAttach = proto.attachShadow;
+    if (typeof originalAttach !== 'function') return;
+
+    proto.attachShadow = new ProxyCtor(originalAttach, {
+      apply(target, thisArg, args) {
+        const shadow = Reflect.apply(target, thisArg, args);
+        watchFrameShadowRoot(shadow);
+        return shadow;
+      },
+    });
+    frameShadowPatchInstalled = true;
+
+    // 探测补丁是否真正作用于页面 realm；脚本管理器沙箱隔离时会为 false
+    try {
+      const probe = pageWindow.document.createElement('div');
+      const probeShadow = probe.attachShadow({ mode: 'closed' });
+      frameShadowPatchEffective = frameShadowRoots.includes(probeShadow);
+      const index = frameShadowRoots.indexOf(probeShadow);
+      if (index >= 0) {
+        frameShadowRoots.splice(index, 1);
+      }
+    } catch {
+      frameShadowPatchEffective = false;
+    }
+  }
+
+  function watchFrameShadowRoot(shadow) {
+    if (!shadow || frameShadowRoots.includes(shadow)) return;
+    frameShadowRoots.push(shadow);
+    tryClickChallengeCheckbox();
+    try {
+      const observer = new pageWindow.MutationObserver(() => {
+        tryClickChallengeCheckbox();
+      });
+      observer.observe(shadow, { childList: true, subtree: true });
+    } catch {
+      // 忽略不可观察的阴影根
+    }
+  }
+
+  function collectFrameCheckboxInputs() {
+    const shadowInputs = [];
+    for (const root of frameShadowRoots) {
+      try {
+        for (const input of root.querySelectorAll('input[type="checkbox"]')) {
+          if (!shadowInputs.includes(input)) shadowInputs.push(input);
+        }
+      } catch {
+        // 忽略不可查询的根
+      }
+    }
+    if (shadowInputs.length > 0) return shadowInputs;
+
+    const lightInputs = [];
+    try {
+      for (const input of pageWindow.document.querySelectorAll('input[type="checkbox"]')) {
+        lightInputs.push(input);
+      }
+    } catch {
+      // 忽略
+    }
+    return lightInputs;
+  }
+
+  function tryClickChallengeCheckbox() {
+    if (!frameAuthorizedUntil || Date.now() > frameAuthorizedUntil) return;
+
+    const inputs = collectFrameCheckboxInputs();
+    if (inputs.length === 0) {
+      if (!frameNoWidgetLogged && frameAuthorizedAt && Date.now() - frameAuthorizedAt > 3000) {
+        frameNoWidgetLogged = true;
+        postChallengeFrameStatus('no-widget');
+      }
+      return;
+    }
+
+    for (const input of inputs) {
+      if (!input || input.disabled || input.checked) continue;
+      const record = frameClickRecords.get(input) || { count: 0, lastAt: 0 };
+      if (record.count >= CONFIG.frameClickMaxPerInput) continue;
+      if (Date.now() - record.lastAt < CONFIG.frameClickRetryMs) continue;
+      record.count += 1;
+      record.lastAt = Date.now();
+      frameClickRecords.set(input, record);
+      dispatchTrustedClick(input);
+      postChallengeFrameStatus('clicked');
+    }
+  }
+
+  function dispatchTrustedClick(input) {
+    frameSpoofTrusted = true;
+    try {
+      const EventCtor = pageWindow.PointerEvent || pageWindow.MouseEvent;
+      const event = new EventCtor('click', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        isPrimary: true,
+        pointerId: -1,
+        view: pageWindow,
+      });
+      input.dispatchEvent(event);
+    } catch {
+      // 忽略点击派发失败
+    } finally {
+      frameSpoofTrusted = false;
+    }
   }
 
   function handleChallengeFrameAuthMessage(event) {
@@ -798,129 +1063,21 @@
     const data = event.data;
     if (!data || typeof data !== 'object' || data.__ldAutoReader !== 'click-challenge') return;
 
-    const now = Date.now();
-    if (now - frameHelperLastClickAt < CONFIG.frameClickMinIntervalMs) return;
-    frameHelperLastClickAt = now;
-
-    if (isFrameChallengeSolved()) {
-      postChallengeFrameStatus(event.origin, 'checked');
-      return;
-    }
-
-    const target = findFrameChallengeTarget();
-    if (!target) {
-      postChallengeFrameStatus(event.origin, 'no-widget');
-      return;
-    }
-
-    clickChallengeElement(target);
-    postChallengeFrameStatus(event.origin, 'clicked');
+    frameParentOrigin = event.origin;
+    frameAuthorizedUntil = Date.now() + CONFIG.frameAuthTtlMs;
+    frameAuthorizedAt = Date.now();
+    tryClickChallengeCheckbox();
   }
 
-  function postChallengeFrameStatus(parentOrigin, status) {
+  function postChallengeFrameStatus(status) {
     try {
       pageWindow.parent.postMessage(
         { __ldAutoReader: 'challenge-frame-status', status, version: CONFIG.version },
-        parentOrigin,
+        frameParentOrigin || '*',
       );
     } catch {
-      // 父页面可能已关闭，忽略
+      // 父页面可能已关闭
     }
-  }
-
-  function isFrameChallengeSolved() {
-    const checkbox = document.querySelector('input[type="checkbox"]');
-    if (checkbox && checkbox.checked) return true;
-    return Boolean(document.querySelector('.ctp-success, .cb-success, #challenge-success, [data-state="success"]'));
-  }
-
-  function findFrameChallengeTarget() {
-    const checkbox = document.querySelector('input[type="checkbox"]:not([disabled])');
-    if (checkbox && isVisible(checkbox)) return checkbox;
-
-    const textSelectors = [
-      'label.ctp-checkbox-label',
-      'label.cb-lb',
-      'label[for]',
-      'label',
-      '[role="checkbox"]',
-      'button',
-    ];
-    for (const selector of textSelectors) {
-      for (const element of document.querySelectorAll(selector)) {
-        if (!isVisible(element)) continue;
-        if (!CHALLENGE_TEXT_RE.test((element.textContent || '').trim())) continue;
-        return element;
-      }
-    }
-
-    // Turnstile 的复选框可能被隐藏，仅在所属验证容器可见时才点击，避免控件尚未渲染时误点
-    if (checkbox) {
-      const wrapper = checkbox.closest('label, .ctp-checkbox-container, #challenge-stage, #cf-stage, form');
-      if (wrapper && isVisible(wrapper)) return wrapper;
-    }
-
-    const stage = document.querySelector('#challenge-stage, .ctp-checkbox-container, #cf-stage');
-    if (stage && isVisible(stage) && CHALLENGE_TEXT_RE.test((stage.textContent || '').trim())) {
-      return stage;
-    }
-    return null;
-  }
-
-  function clickChallengeElement(element) {
-    try {
-      if (typeof element.scrollIntoView === 'function') {
-        element.scrollIntoView({ block: 'center', inline: 'center' });
-      }
-    } catch {
-      // 忽略滚动失败
-    }
-    try {
-      if (typeof element.focus === 'function') {
-        element.focus({ preventScroll: true });
-      }
-    } catch {
-      // 忽略聚焦失败
-    }
-
-    let rect = { left: 0, top: 0, width: 0, height: 0 };
-    try {
-      rect = element.getBoundingClientRect();
-    } catch {
-      // 忽略尺寸读取失败
-    }
-    const clientX = Math.round(rect.left + Math.min(rect.width || 0, 160) / 2);
-    const clientY = Math.round(rect.top + (rect.height || 0) / 2);
-    const base = {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      view: window,
-      clientX,
-      clientY,
-      button: 0,
-      buttons: 1,
-      pointerId: 1,
-      pointerType: 'mouse',
-      isPrimary: true,
-    };
-    const dispatch = (type, options, isPointer = true) => {
-      try {
-        const event = isPointer ? new PointerEvent(type, options) : new MouseEvent(type, options);
-        element.dispatchEvent(event);
-      } catch {
-        // 忽略事件构造或派发失败
-      }
-    };
-
-    dispatch('pointerover', base);
-    dispatch('pointerenter', { ...base, bubbles: false });
-    dispatch('pointermove', base);
-    dispatch('pointerdown', base);
-    dispatch('mousedown', base, false);
-    dispatch('pointerup', { ...base, buttons: 0 });
-    dispatch('mouseup', { ...base, buttons: 0 }, false);
-    dispatch('click', { ...base, buttons: 0 }, false);
   }
 
   async function run() {

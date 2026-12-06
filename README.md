@@ -9,7 +9,7 @@
 - 进入帖子后等待正文渲染并按页面高度自适应分段滚动到底部，按自定义停留时间等待后返回列表。
 - 列表暂无新帖、遇到临时超时或“无法加载该话题”错误页时自动冷却重试、记录临时跳过名单（12 小时 TTL）并返回列表，切回前台自动唤醒。
 - 检测到 429 限流、连续失败或 Cloudflare 人机验证时进入自动冷却/等待，验证通过或冷却结束后无需人工重新点按即可自动续跑；仅在登录失效时安全停机。
-- 识别 Cloudflare 验证框架后，会在 linux.do 授权下向验证框架发送自动点击请求，尝试点击 “Verify you are human” 复选框；自动点击失效时回退为等待人工完成，验证通过后自动续跑。
+- 识别 Cloudflare 验证框架后，通过框架主动上报 + linux.do 回授权的双向消息协同，自动点击验证框架 closed shadow root 内的 “Verify you are human” 复选框，并模拟验证框架要求的可信事件；自动点击失效时回退为等待人工完成，验证通过后自动续跑。
 - 内置跨标签页互斥锁，多开 Linux.do 标签页时自动主备协同，避免并发刷帖触发风控与状态覆盖。
 - 停留时间、滚动节奏、点击前等待与每 15 篇间歇休息均带随机抖动，降低触发风控概率。
 - 支持版本更新自动检测与手动检查，识别新版本后由用户选择 `立即更新` 或 `暂不更新`（同时兼容油猴原生 `@updateURL` / `@downloadURL`）。
@@ -29,6 +29,8 @@
 5. 访问 [https://linux.do/](https://linux.do/)。
 6. 页面右下角会出现 `Linux.do 浏览看板`。
 7. 点击 `开始` 后脚本会开始自动浏览未浏览帖子。
+
+该版本使用 `@run-at document-start` 运行。更新脚本后请确认脚本管理器加载的已是新版本并重新打开 linux.do 页面；如管理器仍缓存旧版本，删除脚本后重新安装。
 
 ## 使用说明
 
@@ -75,23 +77,24 @@ autoListPaths: ['/unseen', '/new', '/unread'],
 
 ## Cloudflare 人机验证自动点击
 
-当脚本检测到 Cloudflare 验证页时，会做两件事：
+Cloudflare Turnstile 会把验证 iframe 放在 closed shadow root 中，iframe 内部的复选框同样位于 closed shadow root，并会检查点击事件的 `isTrusted`。因此本版本采用三段式协同：
 
-1. 在 linux.do 页面查找 `challenges.cloudflare.com` 验证框架，周期性地向框架发送带来源校验的点击授权消息。
-2. 脚本新增的 `https://challenges.cloudflare.com/*` 匹配会在验证框架内运行一个轻量助手；只有收到来自 `https://linux.do` 的授权消息时，才会查找复选框并派发点击事件。
+1. 验证框架内的脚本在 `document-start` 阶段钩住 `attachShadow` 保存 closed shadow root 引用，并钩住 `addEventListener`，在派发点击时让验证框架的监听器看到 `isTrusted=true`。
+2. 验证框架每 2 秒向父页面发送 `challenge-frame-hello`；linux.do 顶层记录 `event.source`，仅在验证等待期间回发带来源校验的 `click-challenge` 授权。
+3. 收到授权后，框架脚本用捕获到的 shadow root 查找 `input[type="checkbox"]`，派发可信点击，并把 `clicked` 状态回传看板。
 
 限制与预期：
 
-- 验证控件位于跨域 iframe 中，普通页面脚本无法直接访问，因此必须允许新域权限，助手才能在框架内部点击。
-- Cloudflare 会校验输入事件的可信度，合成点击不保证被接受；若多轮尝试后仍未通过，看板会提示手动点击一次，验证通过后自动继续浏览。
-- 自动点击只在 linux.do 的验证等待期间触发，不会在其它网站的 Turnstile 控件上主动点击。
-- 该功能只是代替人工点击复选框，验证本身仍由 Cloudflare 完成，不会绕过验证逻辑。
+- 必须允许 `https://challenges.cloudflare.com/*` 权限，并让脚本以 `document-start` + 页面上下文注入（Tampermonkey 默认 `raw` 模式）。如果脚本管理器强制使用隔离沙箱，原型钩子可能无法影响验证框架。
+- 当前方案针对 Turnstile 的 closed shadow root + `isTrusted` 检查；Cloudflare 改版或增加其它检测时仍可能无法通过，此时看板会提示手动点击一次。
+- 自动点击只在 linux.do 的验证等待期间触发，不会在其它网站的 Turnstile 控件上主动点击（消息来源已校验）。
+- 该功能只是代替人工点击复选框，验证本身仍由 Cloudflare 完成。
 
 ## 本地存储和隐私说明
 
 脚本不会主动上传任何个人或浏览记录数据，也没有内置远程统计、Token、Cookie、账号或密码采集。仅在自动周期检测（每 6 小时最多一次）或用户手动点击看板 `检查更新` 时，向本项目的公开 GitHub 源文件拉取元数据以比对版本号。
 
-脚本会在 `https://challenges.cloudflare.com` 的验证框架内运行轻量点击助手，该助手只在收到 linux.do 页面发来的授权消息后工作，不读取、不保存、不上传任何验证答案或账号数据。拒绝该域权限时，自动点击功能不可用，其它功能不受影响。
+脚本会在 `https://challenges.cloudflare.com` 的验证框架内运行轻量点击助手。该助手会钩住验证框架自身的 `attachShadow` / `addEventListener` 以定位 closed shadow root 中的复选框并在点击期间兼容其可信事件检查；它只在收到 linux.do 页面发来的授权消息后工作，不读取、不保存、不上传任何验证答案或账号数据。拒绝该域权限时，自动点击功能不可用，其它功能不受影响。
 
 脚本会在当前浏览器本地保存以下数据：
 
@@ -107,6 +110,7 @@ autoListPaths: ['/unseen', '/new', '/unread'],
 ## 环境和网络注意事项
 
 - 脚本只匹配 `https://linux.do/*` 和验证框架域 `https://challenges.cloudflare.com/*`；后者仅用于跨域验证框架内的点击助手。
+- 自动点击功能推荐 Chrome / Edge + Tampermonkey（默认 `raw` 页面上下文），并需要在加载 linux.do 前允许脚本管理器注入。
 - 需要在已登录 Linux.do 的浏览器环境中使用。
 - Linux.do 可能存在 Cloudflare、人机验证、登录态过期或页面加载较慢等情况，这些都会影响自动浏览流程。
 - 如果页面结构发生变化，脚本可能找不到帖子链接，需要更新帖子选择器。
@@ -129,10 +133,16 @@ autoListPaths: ['/unseen', '/new', '/unread'],
 可能原因：
 
 - 脚本管理器没有授予 `https://challenges.cloudflare.com/*` 权限，验证框架内的点击助手无法运行。
-- Cloudflare 拒绝合成点击事件，或验证控件位于脚本无法访问的封闭 Shadow DOM 中。
+- 脚本管理器把脚本放在隔离沙箱（而非页面上下文），导致 `attachShadow` / `addEventListener` 钩子无法影响验证框架；Tampermonkey 请确认使用默认 `raw` 模式。
+- Cloudflare 改版或增加其它检测，当前 closed shadow root + `isTrusted` 方案未覆盖。
 - 当前验证形态不是复选框，而是需要等待的托管式挑战，脚本会自动等待并在通过后继续。
 
-遇到上述情况时，看板会提示手动点击一次验证；验证通过后无需重新点击 `开始`，脚本会自动续跑。
+遇到上述情况时，看板会提示手动点击一次验证；验证通过后无需重新点击 `开始`，脚本会自动续跑。可观察看板日志判断当前阶段：
+
+- `已连接 Cloudflare 验证框架`：框架已上报；
+- `已向 1 个 Cloudflare 验证框架发送自动点击请求`：授权已发出；
+- `已在 Cloudflare 验证框架内自动点击人机验证`：框架内已点击；
+- `验证框架内未找到复选框`：结构未命中，需要更新适配。
 
 ### 为什么浏览数量没有增加？
 
