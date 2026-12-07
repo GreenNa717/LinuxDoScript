@@ -145,7 +145,6 @@
   let frameAuthorizedAt = 0;
   let frameParentOrigin = '';
   let frameSpoofTrusted = false;
-  let frameHelloTimerId = null;
   let frameNoWidgetLogged = false;
   let topMessageListenerInstalled = false;
   let challengeFrameHelloLogged = false;
@@ -155,6 +154,7 @@
   const activeWaitCancels = new Set();
 
   let panel;
+  let toggleBtnEl;
   let statusEl;
   let logsEl;
   let totalEl;
@@ -268,31 +268,53 @@
     const validModes = ['auto', ...CONFIG.listPaths];
     if (!validModes.includes(state.listMode)) state.listMode = CONFIG.defaultListMode;
     if (typeof state.deepRead !== 'boolean') state.deepRead = false;
-    if (typeof state.listPathIndex !== 'number' || !Number.isFinite(state.listPathIndex) || state.listPathIndex < 0) {
-      state.listPathIndex = 0;
+    if (typeof state.collapsed !== 'boolean') state.collapsed = false;
+    if (!['dark', 'light'].includes(state.theme)) state.theme = 'dark';
+
+    const ensureNonNegInt = (key) => {
+      const value = state[key];
+      state[key] = typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+    };
+    const ensureNonNegNum = (key) => {
+      const value = state[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) state[key] = 0;
+    };
+    const ensureString = (key) => {
+      if (typeof state[key] !== 'string') state[key] = '';
+    };
+
+    ensureNonNegInt('listPathIndex');
+    state.listPathIndex %= CONFIG.autoListPaths.length;
+    ensureNonNegInt('listSweepTriedCount');
+    ensureNonNegInt('sameTopicRepeatCount');
+    ensureNonNegInt('totalViewed');
+    ensureNonNegNum('consecutiveFailures');
+    ensureNonNegNum('spaCycles');
+    ensureNonNegNum('topicsSinceRest');
+    ensureNonNegNum('cooldownUntil');
+    ensureNonNegNum('lastUpdateCheckAt');
+
+    for (const key of [
+      'listUrl',
+      'pendingTopicId',
+      'lastCountedTopicId',
+      'cooldownReason',
+      'waitingGateReason',
+      'ignoredUpdateVersion',
+      'statusText',
+      'lastStopReason',
+    ]) {
+      ensureString(key);
     }
-    state.listPathIndex = Math.floor(state.listPathIndex) % CONFIG.autoListPaths.length;
-    if (typeof state.listSweepTriedCount !== 'number' || !Number.isFinite(state.listSweepTriedCount) || state.listSweepTriedCount < 0) {
-      state.listSweepTriedCount = 0;
-    }
-    state.listSweepTriedCount = Math.floor(state.listSweepTriedCount);
-    if (typeof state.listUrl !== 'string') state.listUrl = '';
-    if (typeof state.pendingTopicId !== 'string') state.pendingTopicId = '';
-    if (typeof state.lastCountedTopicId !== 'string') state.lastCountedTopicId = '';
-    if (typeof state.sameTopicRepeatCount !== 'number' || !Number.isFinite(state.sameTopicRepeatCount) || state.sameTopicRepeatCount < 0) {
-      state.sameTopicRepeatCount = 0;
-    }
-    state.sameTopicRepeatCount = Math.floor(state.sameTopicRepeatCount);
-    if (typeof state.listUrl !== 'string' || (state.listUrl && !isValidListUrl(state.listUrl))) {
+    if (state.listUrl && !isValidListUrl(state.listUrl)) {
       state.listUrl = '';
     }
-    if (typeof state.totalViewed !== 'number' || Number.isNaN(state.totalViewed)) state.totalViewed = 0;
+
     if (typeof state.reviewWaitMs !== 'number' || Number.isNaN(state.reviewWaitMs)) {
       state.reviewWaitMs = CONFIG.defaultReviewWaitMs;
     }
     state.reviewWaitMs = clamp(state.reviewWaitMs, CONFIG.minReviewWaitMs, CONFIG.maxReviewWaitMs);
-    if (!['dark', 'light'].includes(state.theme)) state.theme = 'dark';
-    if (typeof state.collapsed !== 'boolean') state.collapsed = false;
+
     if (!isValidPanelPosition(state.panelPosition)) {
       state.panelPosition = null;
     } else {
@@ -301,26 +323,7 @@
         top: Math.round(state.panelPosition.top),
       };
     }
-    if (typeof state.consecutiveFailures !== 'number' || !Number.isFinite(state.consecutiveFailures)) {
-      state.consecutiveFailures = 0;
-    }
-    if (typeof state.spaCycles !== 'number' || !Number.isFinite(state.spaCycles)) {
-      state.spaCycles = 0;
-    }
-    if (typeof state.topicsSinceRest !== 'number' || !Number.isFinite(state.topicsSinceRest)) {
-      state.topicsSinceRest = 0;
-    }
-    if (typeof state.cooldownUntil !== 'number' || !Number.isFinite(state.cooldownUntil)) {
-      state.cooldownUntil = 0;
-    }
-    if (typeof state.cooldownReason !== 'string') state.cooldownReason = '';
-    if (typeof state.waitingGateReason !== 'string') state.waitingGateReason = '';
-    if (typeof state.lastUpdateCheckAt !== 'number' || !Number.isFinite(state.lastUpdateCheckAt)) {
-      state.lastUpdateCheckAt = 0;
-    }
-    if (typeof state.ignoredUpdateVersion !== 'string') state.ignoredUpdateVersion = '';
-    if (typeof state.statusText !== 'string') state.statusText = '';
-    if (typeof state.lastStopReason !== 'string') state.lastStopReason = '';
+
     if (!Array.isArray(state.logs)) {
       state.logs = [];
     } else {
@@ -350,16 +353,21 @@
     retryDeadline = 0;
   }
 
-  function scheduleResume(delayMs) {
+  function scheduleRetry(delayMs, onFire, epoch = runEpoch) {
     clearRetryTimer();
-    const epoch = runEpoch;
     retryDeadline = Date.now() + delayMs;
     retryTimerId = setTimeout(() => {
       retryTimerId = null;
       retryDeadline = 0;
       if (!isRunActive(epoch) || busy || navigationInFlight) return;
-      void run();
+      onFire();
     }, delayMs);
+  }
+
+  function scheduleResume(delayMs) {
+    scheduleRetry(delayMs, () => {
+      void run();
+    });
   }
 
   function triggerHardNavigation(url) {
@@ -457,6 +465,7 @@
           state.running = true;
           state.listMode = latest.listMode || state.listMode;
           state.reviewWaitMs = latest.reviewWaitMs || state.reviewWaitMs;
+          if (typeof latest.deepRead === 'boolean') state.deepRead = latest.deepRead;
           scheduleResume(500);
           return;
         }
@@ -647,12 +656,7 @@
     saveState();
     syncUi();
 
-    clearRetryTimer();
-    retryDeadline = state.cooldownUntil;
-    retryTimerId = setTimeout(() => {
-      retryTimerId = null;
-      retryDeadline = 0;
-      if (!isRunActive(epoch) || busy || navigationInFlight) return;
+    scheduleRetry(safeDelayMs, () => {
       state.cooldownUntil = 0;
       state.cooldownReason = '';
       saveState();
@@ -664,7 +668,7 @@
         }
       }
       void run();
-    }, safeDelayMs);
+    }, epoch);
   }
 
   function enterGateWait(reason, epoch) {
@@ -680,12 +684,7 @@
     syncUi();
     startGateAutoClick();
 
-    clearRetryTimer();
-    retryDeadline = Date.now() + CONFIG.gatePollIntervalMs;
-    retryTimerId = setTimeout(() => {
-      retryTimerId = null;
-      retryDeadline = 0;
-      if (!isRunActive(nextEpoch) || busy || navigationInFlight) return;
+    scheduleRetry(CONFIG.gatePollIntervalMs, () => {
       const gate = detectGateState();
       if (!gate && hasMainOutletContent()) {
         state.waitingGateReason = '';
@@ -696,7 +695,7 @@
       } else {
         enterGateWait((gate && gate.reason) || reason, nextEpoch);
       }
-    }, CONFIG.gatePollIntervalMs);
+    }, nextEpoch);
   }
 
   async function abortIfGateDetected(epoch = runEpoch) {
@@ -895,7 +894,7 @@
     }
     pageWindow.addEventListener('message', handleChallengeFrameAuthMessage);
     sendChallengeFrameHello();
-    frameHelloTimerId = setInterval(sendChallengeFrameHello, CONFIG.frameHelloIntervalMs);
+    setInterval(sendChallengeFrameHello, CONFIG.frameHelloIntervalMs);
     try {
       const observer = new pageWindow.MutationObserver(() => {
         tryClickChallengeCheckbox();
@@ -1440,12 +1439,7 @@
     const msg = `所有列表暂无未读新帖，${waitSec} 秒后刷新重扫`;
     updateStatus(msg);
     addLog(msg);
-    clearRetryTimer();
-    retryDeadline = Date.now() + delayMs;
-    retryTimerId = setTimeout(() => {
-      retryTimerId = null;
-      retryDeadline = 0;
-      if (!isRunActive(epoch) || busy || navigationInFlight) return;
+    scheduleRetry(delayMs, () => {
       state.listPathIndex = 0;
       const target = pickListUrl();
       state.listUrl = target;
@@ -1455,7 +1449,7 @@
       } else {
         void run();
       }
-    }, delayMs);
+    }, epoch);
   }
 
   async function navigateToTopic(linkEl, topicId, epoch) {
@@ -1713,13 +1707,13 @@
       !isTopicPage()
       && (location.pathname === targetPath || location.pathname.startsWith(`${targetPath}/`))
     );
+    const waitArrival = (ms = timeoutMs) => waitFor(() => isAtTargetList() && hasMainOutletContent(), ms, epoch);
 
     const navLink = findListNavLink(targetPath);
     if (navLink) {
       try {
         navLink.click();
-        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
-        if (arrived) return true;
+        if (await waitArrival()) return true;
       } catch {
         // 回退到下一策略
       }
@@ -1736,8 +1730,7 @@
           '/latest': 'discovery.latest',
         };
         router.transitionTo(routeNameMap[targetPath] || targetPath);
-        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
-        if (arrived) return true;
+        if (await waitArrival()) return true;
       }
     } catch {
       // 回退到 DiscourseURL
@@ -1747,8 +1740,7 @@
       const discourseUrl = pageWindow.Discourse?.URL || pageWindow.require?.('discourse/lib/url')?.default;
       if (discourseUrl && typeof discourseUrl.routeTo === 'function') {
         discourseUrl.routeTo(targetPath);
-        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
-        if (arrived) return true;
+        if (await waitArrival()) return true;
       }
     } catch {
       // 回退到原生链接委托
@@ -1766,8 +1758,7 @@
         } finally {
           tempLink.remove();
         }
-        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
-        if (arrived) return true;
+        if (await waitArrival()) return true;
       }
     } catch {
       // 回退到 history.back
@@ -1776,8 +1767,7 @@
     if (lastSpaListUrl && isValidListUrl(lastSpaListUrl) && isTopicPage() && window.history.length > 1) {
       try {
         window.history.back();
-        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), 1500, epoch);
-        if (arrived) return true;
+        if (await waitArrival(1500)) return true;
       } catch {
         // 回退到整页跳转
       }
@@ -1827,12 +1817,7 @@
       saveState();
       syncUi();
 
-      clearRetryTimer();
-      retryDeadline = Date.now() + delayMs;
-      retryTimerId = setTimeout(() => {
-        retryTimerId = null;
-        retryDeadline = 0;
-        if (!isRunActive(epoch) || busy || navigationInFlight) return;
+      scheduleRetry(delayMs, () => {
         if (shouldReloadOnRetry) {
           const target = state.listUrl || pickListUrl();
           if (target) {
@@ -1841,7 +1826,7 @@
           }
         }
         void run();
-      }, delayMs);
+      }, epoch);
     })();
   }
 
@@ -2009,6 +1994,7 @@
   function resetCache() {
     visited.clear();
     failedTopicAttempts.clear();
+    lastSpaListUrl = '';
     for (const key of Object.keys(skippedTopics)) {
       delete skippedTopics[key];
     }
@@ -2291,8 +2277,7 @@
   function syncUi() {
     if (!panel) return;
 
-    const toggleBtn = panel.querySelector('[data-role="toggle"]');
-    if (toggleBtn) toggleBtn.textContent = state.running ? '停止' : '开始';
+    if (toggleBtnEl) toggleBtnEl.textContent = state.running ? '停止' : '开始';
     if (totalEl) totalEl.textContent = String(state.totalViewed);
     if (visitedEl) visitedEl.textContent = String(visited.size);
     if (waitInputEl) waitInputEl.value = String(Math.round(state.reviewWaitMs / 1000));
@@ -2723,6 +2708,7 @@
   }
 
   function cacheUiRefs() {
+    toggleBtnEl = panel.querySelector('[data-role="toggle"]');
     statusEl = panel.querySelector('[data-role="status"]');
     logsEl = panel.querySelector('[data-role="logs"]');
     totalEl = panel.querySelector('[data-role="total-viewed"]');
@@ -2743,7 +2729,7 @@
   }
 
   function bindUiEvents() {
-    panel.querySelector('[data-role="toggle"]').addEventListener('click', () => {
+    toggleBtnEl.addEventListener('click', () => {
       if (state.running) {
         stop();
       } else {
