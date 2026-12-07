@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.8.1
+// @version      1.8.2
 // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
@@ -52,12 +52,12 @@
     recoveryCooldownMs: 180000,
     gateConfirmMs: 2500,
     gatePollIntervalMs: 5000,
-    gateAutoClickMaxRounds: 12,
+    gateAutoClickMaxRounds: 48,
     gateAutoClickRoundIntervalMs: 2500,
     frameHelloIntervalMs: 2000,
     frameAuthTtlMs: 20000,
-    frameClickRetryMs: 2000,
-    frameClickMaxPerInput: 5,
+    frameClickRetryMs: 3000,
+    frameClickMaxPerInput: 8,
     watchdogIntervalMs: 15000,
     lockTtlMs: 25000,
     maxConsecutiveFailures: 10,
@@ -746,6 +746,9 @@
         addLog(`已连接 Cloudflare 验证框架${sandbox}${patch}`);
       }
       if (state.waitingGateReason) {
+        if (gateAutoClickTimerId === null && !gateAutoClickExhausted) {
+          startGateAutoClick();
+        }
         postChallengeClickAuth(source, event.origin);
       }
       return;

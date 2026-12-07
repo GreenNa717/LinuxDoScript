@@ -81,7 +81,7 @@ Cloudflare Turnstile 会把验证 iframe 放在 closed shadow root 中，iframe 
 
 1. 验证框架内的脚本在 `document-start` 阶段钩住 `attachShadow` 保存 closed shadow root 引用，并钩住 `addEventListener`，在派发点击时让验证框架的监听器看到 `isTrusted=true`。
 2. 验证框架每 2 秒向父页面发送 `challenge-frame-hello`；linux.do 顶层记录 `event.source`，仅在验证等待期间回发带来源校验的 `click-challenge` 授权。
-3. 收到授权后，框架脚本用捕获到的 shadow root 查找可见的 `input[type="checkbox"]`，按控件中心坐标派发 pointerover/move/down、mousedown、pointerup、mouseup、click 序列；若复选框未勾选则尝试关联的 label，并把 `clicked` 与点击后 `checked` 状态回传看板。若第一次点击发生在验证处理器就绪前，后续授权会复位复选框并重试，最多 5 次。
+3. 收到授权后，框架脚本用捕获到的 shadow root 查找可见的 `input[type="checkbox"]`，按控件中心坐标派发 pointerover/move/down、mousedown、pointerup、mouseup、click 序列；若复选框未勾选则尝试关联的 label，并把 `clicked` 与点击后 `checked` 状态回传看板。若第一次点击发生在验证处理器就绪前，后续授权会复位复选框并重试，最多 8 次。验证框架可能晚于验证页出现，顶层会在最多约 2 分钟内持续授权重试。
 
 限制与预期：
 
