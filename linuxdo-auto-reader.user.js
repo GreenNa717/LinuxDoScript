@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.9.0
+// @version      1.9.1
 // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
@@ -71,7 +71,7 @@
     maxVisited: 800,
     skippedTtlMs: 12 * 60 * 60 * 1000,
     maxLogs: 8,
-    version: '1.9.0',
+    version: '1.9.1',
     updateCheckUrls: [
       'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
       'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
@@ -109,10 +109,54 @@
   ];
   const CHALLENGE_TITLE_RE = /just a moment|attention required|checking your browser|请稍候|安全检查/i;
 
-  const storage = createStorage();
-  const state = loadJson(KEY_STATE, createDefaultState());
-  const visited = new Set(loadJson(KEY_VISITED, []));
-  const skippedTopics = loadSkippedTopics();
+  let isSubFrame = false;
+  try {
+    isSubFrame = pageWindow.top !== pageWindow;
+  } catch {
+    isSubFrame = true;
+  }
+
+  function getOriginHostname(origin) {
+    try {
+      return new URL(origin).hostname;
+    } catch {
+      return '';
+    }
+  }
+
+  function isLinuxDoChallengeFrame() {
+    if (location.hostname !== 'challenges.cloudflare.com' || !isSubFrame) {
+      return false;
+    }
+    try {
+      const ancestors = pageWindow.location && pageWindow.location.ancestorOrigins;
+      if (ancestors && typeof ancestors.length === 'number' && ancestors.length > 0) {
+        const topHost = getOriginHostname(ancestors[ancestors.length - 1]);
+        if (topHost !== 'linux.do') return false;
+        for (let i = 0; i < ancestors.length; i += 1) {
+          const host = getOriginHostname(ancestors[i]);
+          if (host !== 'linux.do' && host !== 'challenges.cloudflare.com') {
+            return false;
+          }
+        }
+        return true;
+      }
+    } catch {
+      // 忽略读取 ancestorOrigins 失败，回退 referrer 检查
+    }
+    return getOriginHostname(document.referrer) === 'linux.do';
+  }
+
+  const isChallengeFrameContext = isLinuxDoChallengeFrame();
+  const isLinuxDoTopContext = location.hostname === 'linux.do' && !isSubFrame;
+  if (!isChallengeFrameContext && !isLinuxDoTopContext) {
+    return;
+  }
+
+  const storage = isLinuxDoTopContext ? createStorage() : null;
+  const state = isLinuxDoTopContext ? loadJson(KEY_STATE, createDefaultState()) : null;
+  const visited = isLinuxDoTopContext ? new Set(loadJson(KEY_VISITED, [])) : null;
+  const skippedTopics = isLinuxDoTopContext ? loadSkippedTopics() : null;
   const failedTopicAttempts = new Map();
 
   let busy = false;
@@ -206,21 +250,12 @@
   }
 
   function bootstrap() {
-    let isSubFrame = false;
-    try {
-      isSubFrame = pageWindow.top !== pageWindow;
-    } catch {
-      isSubFrame = true;
-    }
-
-    if (location.hostname === 'challenges.cloudflare.com') {
-      if (isSubFrame) {
-        startFrameChallengeHelper();
-      }
+    if (isChallengeFrameContext) {
+      startFrameChallengeHelper();
       return;
     }
 
-    if (location.hostname !== 'linux.do' || isSubFrame) return;
+    if (!isLinuxDoTopContext) return;
 
     if (!topMessageListenerInstalled) {
       topMessageListenerInstalled = true;
@@ -722,14 +757,6 @@
 
     enterGateWait(gate.reason, epoch);
     return true;
-  }
-
-  function getOriginHostname(origin) {
-    try {
-      return new URL(origin).hostname;
-    } catch {
-      return '';
-    }
   }
 
   function pruneChallengeFrameSources() {

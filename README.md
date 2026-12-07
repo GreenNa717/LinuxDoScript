@@ -65,7 +65,7 @@ Cloudflare Turnstile 会将验证 iframe 放在 closed shadow root 中，iframe 
 
 - 必须授予 `https://challenges.cloudflare.com/*` 权限，且以 `document-start` + 页面上下文（Tampermonkey 默认 `raw` 模式）注入；若被强制隔离沙箱，原型钩子将无法作用于验证框架。
 - Cloudflare 的托管式挑战可能校验真实鼠键轨迹或浏览器风控评分；此时即使合成事件被监听器接收也可能被风控重置，看板会提示手动点击一次。
-- 自动点击仅在 `linux.do` 处于验证等待期间触发（已校验消息来源），不会对其它站点的 Turnstile 控件生效。
+- 自动点击仅在确认顶层祖先站点为 `linux.do` 且处于验证等待期间触发（`document-start` 先校验 `location.ancestorOrigins` / `document.referrer`）；在其它网站嵌入 Cloudflare 验证框时脚本会直接退出，不会注入任何原型钩子、读取本地存储或发送消息，避免干扰其它站点的 Cloudflare 验证。
 
 ## 本地存储与隐私说明
 
