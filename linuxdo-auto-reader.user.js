@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.8.0
+// @version      1.8.1
 // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
@@ -55,9 +55,9 @@
     gateAutoClickMaxRounds: 12,
     gateAutoClickRoundIntervalMs: 2500,
     frameHelloIntervalMs: 2000,
-    frameAuthTtlMs: 15000,
-    frameClickRetryMs: 2500,
-    frameClickMaxPerInput: 3,
+    frameAuthTtlMs: 20000,
+    frameClickRetryMs: 2000,
+    frameClickMaxPerInput: 5,
     watchdogIntervalMs: 15000,
     lockTtlMs: 25000,
     maxConsecutiveFailures: 10,
@@ -128,6 +128,8 @@
   let gateAutoClickSentLogged = false;
   let gateAutoClickNoFrameLogged = false;
   let frameStatusLogged = false;
+  let frameFirstClickChecked = null;
+  let frameStateReported = false;
   let frameCheckedLogged = false;
   let frameHelperStarted = false;
   let frameTrustedPatchInstalled = false;
@@ -753,9 +755,28 @@
 
     const status = String(data.status || '');
     if (status === 'clicked') {
+      const detail = data.detail && typeof data.detail === 'object' ? data.detail : null;
+      const parts = [];
+      if (detail && detail.target) parts.push(detail.target);
+      if (detail && typeof detail.checked === 'boolean') parts.push(`checked=${detail.checked}`);
+      if (detail && detail.aria) parts.push(`aria=${String(detail.aria).slice(0, 40)}`);
+      const suffix = parts.length > 0 ? `（${parts.join('，')}）` : '';
+
       if (!frameStatusLogged) {
         frameStatusLogged = true;
-        addLog('已在 Cloudflare 验证框架内自动点击人机验证');
+        frameFirstClickChecked = Boolean(detail && detail.checked === true);
+        addLog(`已在 Cloudflare 验证框架内自动点击人机验证${suffix}`);
+      } else if (detail && detail.checked === true && frameFirstClickChecked === false) {
+        frameFirstClickChecked = true;
+        addLog('再次点击后复选框已勾选');
+      }
+      return;
+    }
+    if (status === 'clicked-state') {
+      const detail = data.detail && typeof data.detail === 'object' ? data.detail : {};
+      if (!frameStateReported) {
+        frameStateReported = true;
+        addLog(`点击后 2.5 秒复选框 checked=${detail.checked === true}`);
       }
       return;
     }
@@ -778,6 +799,8 @@
     gateAutoClickSentLogged = false;
     gateAutoClickNoFrameLogged = false;
     frameStatusLogged = false;
+    frameFirstClickChecked = null;
+    frameStateReported = false;
     frameCheckedLogged = false;
     gateAutoClickTimerId = setInterval(tickGateAutoClick, CONFIG.gateAutoClickRoundIntervalMs);
     tickGateAutoClick();
@@ -1025,34 +1048,137 @@
       return;
     }
 
-    for (const input of inputs) {
-      if (!input || input.disabled || input.checked) continue;
-      const record = frameClickRecords.get(input) || { count: 0, lastAt: 0 };
-      if (record.count >= CONFIG.frameClickMaxPerInput) continue;
-      if (Date.now() - record.lastAt < CONFIG.frameClickRetryMs) continue;
-      record.count += 1;
-      record.lastAt = Date.now();
-      frameClickRecords.set(input, record);
-      dispatchTrustedClick(input);
-      postChallengeFrameStatus('clicked');
+    const visibleInputs = inputs.filter((input) => isVisible(input));
+    const input = visibleInputs[0] || inputs[0];
+    if (!input || input.disabled) return;
+
+    const record = frameClickRecords.get(input) || { count: 0, lastAt: 0 };
+    if (record.count >= CONFIG.frameClickMaxPerInput) return;
+    if (Date.now() - record.lastAt < CONFIG.frameClickRetryMs) return;
+    record.count += 1;
+    record.lastAt = Date.now();
+    frameClickRecords.set(input, record);
+
+    // Turnstile 的 checked 只表示复选框被勾选，不等于验证已通过。
+    // 第一次点击可能发生在验证处理器就绪前，因此重试前先复位，确保每次都有一次真实点击。
+    if (input.checked) {
+      try {
+        input.checked = false;
+      } catch {
+        // 忽略只读 check 状态
+      }
+    }
+
+    const result = clickChallengeControl(input);
+    postChallengeFrameStatus('clicked', {
+      target: result.target,
+      checked: Boolean(input.checked),
+      aria: input.getAttribute ? String(input.getAttribute('aria-label') || '') : '',
+      inputVisible: isVisible(input),
+      attempt: record.count,
+    });
+    scheduleFrameClickStateReport(input);
+  }
+
+  function findChallengeLabel(input) {
+    try {
+      if (input.closest) {
+        const wrapped = input.closest('label');
+        if (wrapped) return wrapped;
+      }
+      if (input.id) {
+        for (const label of pageWindow.document.querySelectorAll('label')) {
+          if (label.htmlFor === input.id) return label;
+        }
+      }
+    } catch {
+      // 忽略
+    }
+    return null;
+  }
+
+  function clickChallengeControl(input) {
+    let target = 'input';
+    dispatchTrustedClick(input);
+    if (!input.checked) {
+      const label = findChallengeLabel(input);
+      if (label) {
+        target = 'label';
+        dispatchTrustedClick(label);
+      }
+    }
+    return { target, checked: Boolean(input.checked) };
+  }
+
+  function scheduleFrameClickStateReport(input) {
+    try {
+      setTimeout(() => {
+        try {
+          postChallengeFrameStatus('clicked-state', {
+            checked: Boolean(input.checked),
+            connected: Boolean(input.isConnected),
+          });
+        } catch {
+          // 忽略
+        }
+      }, 2500);
+    } catch {
+      // 忽略
     }
   }
 
-  function dispatchTrustedClick(input) {
+  function dispatchTrustedClick(element) {
     frameSpoofTrusted = true;
     try {
-      const EventCtor = pageWindow.PointerEvent || pageWindow.MouseEvent;
-      const event = new EventCtor('click', {
+      const rect = element.getBoundingClientRect();
+      const clientX = Math.round(rect.left + Math.min(rect.width || 0, 300) / 2);
+      const clientY = Math.round(rect.top + (rect.height || 0) / 2);
+      const screenX = Math.round((Number(pageWindow.screenX) || 0) + clientX);
+      const screenY = Math.round((Number(pageWindow.screenY) || 0) + clientY);
+
+      const base = {
         bubbles: true,
         cancelable: true,
         composed: true,
-        isPrimary: true,
-        pointerId: -1,
         view: pageWindow,
-      });
-      input.dispatchEvent(event);
+        clientX,
+        clientY,
+        screenX,
+        screenY,
+        button: 0,
+        buttons: 0,
+        detail: 1,
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+      };
+
+      const PointerCtor = pageWindow.PointerEvent;
+      const MouseCtor = pageWindow.MouseEvent;
+      const fire = (type, Ctor, overrides = {}) => {
+        if (typeof Ctor !== 'function') return false;
+        try {
+          element.dispatchEvent(new Ctor(type, { ...base, ...overrides }));
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      if (PointerCtor) {
+        fire('pointerover', PointerCtor);
+        fire('pointerenter', PointerCtor, { bubbles: false });
+        fire('pointermove', PointerCtor);
+        fire('pointerdown', PointerCtor, { buttons: 1 });
+      }
+      fire('mousedown', MouseCtor || PointerCtor, { buttons: 1 });
+      if (PointerCtor) {
+        fire('pointerup', PointerCtor);
+      }
+      fire('mouseup', MouseCtor || PointerCtor);
+      return fire('click', PointerCtor || MouseCtor);
     } catch {
-      // 忽略点击派发失败
+      return false;
     } finally {
       frameSpoofTrusted = false;
     }
@@ -1069,10 +1195,15 @@
     tryClickChallengeCheckbox();
   }
 
-  function postChallengeFrameStatus(status) {
+  function postChallengeFrameStatus(status, detail) {
     try {
       pageWindow.parent.postMessage(
-        { __ldAutoReader: 'challenge-frame-status', status, version: CONFIG.version },
+        {
+          __ldAutoReader: 'challenge-frame-status',
+          status,
+          detail: detail || null,
+          version: CONFIG.version,
+        },
         frameParentOrigin || '*',
       );
     } catch {

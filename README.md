@@ -9,7 +9,7 @@
 - 进入帖子后等待正文渲染并按页面高度自适应分段滚动到底部，按自定义停留时间等待后返回列表。
 - 列表暂无新帖、遇到临时超时或“无法加载该话题”错误页时自动冷却重试、记录临时跳过名单（12 小时 TTL）并返回列表，切回前台自动唤醒。
 - 检测到 429 限流、连续失败或 Cloudflare 人机验证时进入自动冷却/等待，验证通过或冷却结束后无需人工重新点按即可自动续跑；仅在登录失效时安全停机。
-- 识别 Cloudflare 验证框架后，通过框架主动上报 + linux.do 回授权的双向消息协同，自动点击验证框架 closed shadow root 内的 “Verify you are human” 复选框，并模拟验证框架要求的可信事件；自动点击失效时回退为等待人工完成，验证通过后自动续跑。
+- 识别 Cloudflare 验证框架后，通过框架主动上报 + linux.do 回授权的双向消息协同，自动点击验证框架 closed shadow root 内的 “Verify you are human” 复选框，点击带真实坐标与 pointerdown/pointerup/click 序列，并模拟验证框架要求的可信事件；自动点击失效时回退为等待人工完成，验证通过后自动续跑。
 - 内置跨标签页互斥锁，多开 Linux.do 标签页时自动主备协同，避免并发刷帖触发风控与状态覆盖。
 - 停留时间、滚动节奏、点击前等待与每 15 篇间歇休息均带随机抖动，降低触发风控概率。
 - 支持版本更新自动检测与手动检查，识别新版本后由用户选择 `立即更新` 或 `暂不更新`（同时兼容油猴原生 `@updateURL` / `@downloadURL`）。
@@ -81,12 +81,12 @@ Cloudflare Turnstile 会把验证 iframe 放在 closed shadow root 中，iframe 
 
 1. 验证框架内的脚本在 `document-start` 阶段钩住 `attachShadow` 保存 closed shadow root 引用，并钩住 `addEventListener`，在派发点击时让验证框架的监听器看到 `isTrusted=true`。
 2. 验证框架每 2 秒向父页面发送 `challenge-frame-hello`；linux.do 顶层记录 `event.source`，仅在验证等待期间回发带来源校验的 `click-challenge` 授权。
-3. 收到授权后，框架脚本用捕获到的 shadow root 查找 `input[type="checkbox"]`，派发可信点击，并把 `clicked` 状态回传看板。
+3. 收到授权后，框架脚本用捕获到的 shadow root 查找可见的 `input[type="checkbox"]`，按控件中心坐标派发 pointerover/move/down、mousedown、pointerup、mouseup、click 序列；若复选框未勾选则尝试关联的 label，并把 `clicked` 与点击后 `checked` 状态回传看板。若第一次点击发生在验证处理器就绪前，后续授权会复位复选框并重试，最多 5 次。
 
 限制与预期：
 
 - 必须允许 `https://challenges.cloudflare.com/*` 权限，并让脚本以 `document-start` + 页面上下文注入（Tampermonkey 默认 `raw` 模式）。如果脚本管理器强制使用隔离沙箱，原型钩子可能无法影响验证框架。
-- 当前方案针对 Turnstile 的 closed shadow root + `isTrusted` 检查；Cloudflare 改版或增加其它检测时仍可能无法通过，此时看板会提示手动点击一次。
+- Cloudflare 的 managed challenge 可能校验真实可信输入、鼠标轨迹或浏览器风控评分；合成事件即使被页面监听器接收，也可能被风控拒绝。此时看板会提示手动点击一次。
 - 自动点击只在 linux.do 的验证等待期间触发，不会在其它网站的 Turnstile 控件上主动点击（消息来源已校验）。
 - 该功能只是代替人工点击复选框，验证本身仍由 Cloudflare 完成。
 
@@ -141,7 +141,9 @@ Cloudflare Turnstile 会把验证 iframe 放在 closed shadow root 中，iframe 
 
 - `已连接 Cloudflare 验证框架`：框架已上报；
 - `已向 1 个 Cloudflare 验证框架发送自动点击请求`：授权已发出；
-- `已在 Cloudflare 验证框架内自动点击人机验证`：框架内已点击；
+- `已在 Cloudflare 验证框架内自动点击人机验证（input，checked=true/false，aria=…）`：框架内已点击并回报点击后状态；
+- `点击后 2.5 秒复选框 checked=true/false`：点击后短暂状态；若先 `true` 后 `false`，通常说明 Cloudflare 风控重置了复选框，而不是点击没落到控件上；
+- `再次点击后复选框已勾选`：第一次点击未勾选，后续重试成功勾选；
 - `验证框架内未找到复选框`：结构未命中，需要更新适配。
 
 ### 为什么浏览数量没有增加？
