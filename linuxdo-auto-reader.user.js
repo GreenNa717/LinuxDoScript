@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.8.2
+// @version      1.8.3
 // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
@@ -41,8 +41,8 @@
     restMaxMs: 20000,
     pageReadyTimeoutMs: 45000,
     topicReadyTimeoutMs: 25000,
-    spaNavigateTimeoutMs: 4500,
-    hiddenSpaNavigateTimeoutMs: 10000,
+    spaNavigateTimeoutMs: 2500,
+    hiddenSpaNavigateTimeoutMs: 6000,
     emptyListRetryMinMs: 45000,
     emptyListRetryMaxMs: 75000,
     retryBaseDelayMs: 5000,
@@ -66,7 +66,7 @@
     maxVisited: 800,
     skippedTtlMs: 12 * 60 * 60 * 1000,
     maxLogs: 8,
-    version: '1.8.0',
+    version: '1.8.3',
     updateCheckUrls: [
       'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
       'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
@@ -178,6 +178,7 @@
       listUrl: '',
       pendingTopicId: '',
       lastCountedTopicId: '',
+      sameTopicRepeatCount: 0,
       totalViewed: 0,
       reviewWaitMs: CONFIG.defaultReviewWaitMs,
       theme: 'dark',
@@ -270,6 +271,13 @@
     if (typeof state.listUrl !== 'string') state.listUrl = '';
     if (typeof state.pendingTopicId !== 'string') state.pendingTopicId = '';
     if (typeof state.lastCountedTopicId !== 'string') state.lastCountedTopicId = '';
+    if (typeof state.sameTopicRepeatCount !== 'number' || !Number.isFinite(state.sameTopicRepeatCount) || state.sameTopicRepeatCount < 0) {
+      state.sameTopicRepeatCount = 0;
+    }
+    state.sameTopicRepeatCount = Math.floor(state.sameTopicRepeatCount);
+    if (typeof state.listUrl !== 'string' || (state.listUrl && !isValidListUrl(state.listUrl))) {
+      state.listUrl = '';
+    }
     if (typeof state.totalViewed !== 'number' || Number.isNaN(state.totalViewed)) state.totalViewed = 0;
     if (typeof state.reviewWaitMs !== 'number' || Number.isNaN(state.reviewWaitMs)) {
       state.reviewWaitMs = CONFIG.defaultReviewWaitMs;
@@ -347,6 +355,7 @@
   }
 
   function triggerHardNavigation(url) {
+    releaseLockIfOwned();
     navigationInFlight = true;
     setTimeout(() => {
       navigationInFlight = false;
@@ -452,10 +461,16 @@
         }
       }
     });
-    window.addEventListener('beforeunload', () => {
+    const onUnload = () => {
       navigationInFlight = true;
       releaseLockIfOwned();
-    });
+    };
+    window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pagehide', onUnload);
+    if (pageWindow && pageWindow !== window && typeof pageWindow.addEventListener === 'function') {
+      pageWindow.addEventListener('beforeunload', onUnload);
+      pageWindow.addEventListener('pagehide', onUnload);
+    }
 
     if (watchdogTimerId === null) {
       watchdogTimerId = setInterval(() => {
@@ -484,7 +499,9 @@
         }
 
         if (busy) {
-          renewLockIfOwned();
+          if (!navigationInFlight) {
+            renewLockIfOwned();
+          }
         } else if (!navigationInFlight && retryTimerId === null) {
           if (state.cooldownUntil > Date.now()) {
             scheduleResume(state.cooldownUntil - Date.now());
@@ -499,7 +516,15 @@
 
   function handlePossibleRouteChange() {
     if (location.href === lastObservedHref) return;
+    const prevTopicId = getTopicId(lastObservedHref);
+    const nextTopicId = getTopicId(location.href);
     lastObservedHref = location.href;
+
+    // 同一帖子内因滚动更新楼层号（如 /t/topic/123 -> /t/topic/123/5）不应打断正在进行的硬跳转
+    if (navigationInFlight && prevTopicId && prevTopicId === nextTopicId) {
+      return;
+    }
+
     navigationInFlight = false;
     if (state.running && state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
       state.waitingGateReason = '';
@@ -1323,9 +1348,13 @@
     if (!(await wait(thinkDelayMs, epoch))) return false;
     if (await abortIfGateDetected(epoch)) return false;
 
+    if (!isListPage() || isTopicPage()) {
+      return false;
+    }
+
     state.pendingTopicId = topicId;
-    state.listUrl = location.href;
-    lastSpaListUrl = location.href;
+    state.listUrl = isValidListUrl(location.href) ? location.href : pickListUrl();
+    lastSpaListUrl = state.listUrl;
     saveState();
     syncUi();
 
@@ -1444,7 +1473,27 @@
     if (!topicId) return false;
 
     if (state.pendingTopicId && state.pendingTopicId !== topicId) {
+      rememberVisited(state.pendingTopicId);
       addLog(`帖子变更：预期 ${state.pendingTopicId}，实际 ${topicId}`);
+    }
+
+    if (state.lastCountedTopicId === topicId) {
+      state.sameTopicRepeatCount += 1;
+      if (state.sameTopicRepeatCount >= 2) {
+        rememberVisited(topicId);
+        rememberSkipped(topicId);
+        state.sameTopicRepeatCount = 0;
+        state.pendingTopicId = '';
+        saveState();
+        addLog(`检测到停留在同一帖子 ${topicId}，已强制跳过并返回列表`);
+        const target = isValidListUrl(state.listUrl) ? state.listUrl : pickListUrl();
+        triggerHardNavigation(target);
+        return false;
+      }
+      saveState();
+    } else if (state.sameTopicRepeatCount !== 0) {
+      state.sameTopicRepeatCount = 0;
+      saveState();
     }
 
     updateStatus(`等待帖子 ${topicId} 正文加载`);
@@ -1547,10 +1596,13 @@
   }
 
   async function goToList(epoch) {
-    const target = state.listUrl || pickListUrl();
+    const target = isValidListUrl(state.listUrl) ? state.listUrl : pickListUrl();
     if (!target) {
       stop('缺少列表地址');
       return false;
+    }
+    if (state.listUrl !== target) {
+      state.listUrl = target;
     }
 
     state.pendingTopicId = '';
@@ -1587,10 +1639,14 @@
     } catch {
       targetPath = getActiveListPath();
     }
+    if (!CONFIG.listPaths.some((p) => targetPath === p || targetPath.startsWith(`${p}/`))) {
+      targetPath = getActiveListPath();
+    }
 
     const timeoutMs = getEffectiveSpaTimeoutMs();
     const isAtTargetList = () => (
-      location.pathname === targetPath || location.pathname.startsWith(`${targetPath}/`)
+      !isTopicPage()
+      && (location.pathname === targetPath || location.pathname.startsWith(`${targetPath}/`))
     );
 
     const navLink = findListNavLink(targetPath);
@@ -1600,17 +1656,7 @@
         const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
         if (arrived) return true;
       } catch {
-        // 回退到 router
-      }
-    }
-
-    if (lastSpaListUrl && lastSpaListUrl === targetUrl && isTopicPage() && window.history.length > 1) {
-      try {
-        window.history.back();
-        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
-        if (arrived) return true;
-      } catch {
-        // 回退到 router
+        // 回退到下一策略
       }
     }
 
@@ -1618,7 +1664,13 @@
       const container = pageWindow.Discourse?.__container__;
       const router = container?.lookup?.('service:router');
       if (router && typeof router.transitionTo === 'function') {
-        router.transitionTo(targetPath);
+        const routeNameMap = {
+          '/unseen': 'discovery.unseen',
+          '/new': 'discovery.new',
+          '/unread': 'discovery.unread',
+          '/latest': 'discovery.latest',
+        };
+        router.transitionTo(routeNameMap[targetPath] || targetPath);
         const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
         if (arrived) return true;
       }
@@ -1634,7 +1686,36 @@
         if (arrived) return true;
       }
     } catch {
-      // 回退到整页跳转
+      // 回退到原生链接委托
+    }
+
+    try {
+      const outlet = document.querySelector('#main-outlet, .ember-application, body');
+      if (outlet) {
+        const tempLink = document.createElement('a');
+        tempLink.href = targetPath;
+        tempLink.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;pointer-events:none;';
+        outlet.appendChild(tempLink);
+        try {
+          tempLink.click();
+        } finally {
+          tempLink.remove();
+        }
+        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), timeoutMs, epoch);
+        if (arrived) return true;
+      }
+    } catch {
+      // 回退到 history.back
+    }
+
+    if (lastSpaListUrl && isValidListUrl(lastSpaListUrl) && isTopicPage() && window.history.length > 1) {
+      try {
+        window.history.back();
+        const arrived = await waitFor(() => isAtTargetList() && hasMainOutletContent(), 1500, epoch);
+        if (arrived) return true;
+      } catch {
+        // 回退到整页跳转
+      }
     }
 
     return false;
@@ -1709,6 +1790,16 @@
   function pickListUrl() {
     const path = getActiveListPath() || '/unseen';
     return new URL(path, location.origin).href;
+  }
+
+  function isValidListUrl(url) {
+    try {
+      const parsed = new URL(url, location.origin);
+      if (parsed.origin !== location.origin) return false;
+      return CONFIG.listPaths.some((path) => parsed.pathname === path || parsed.pathname.startsWith(`${path}/`));
+    } catch {
+      return false;
+    }
   }
 
   function isListPage() {
@@ -1833,6 +1924,8 @@
     navigationInFlight = false;
     standbyByLock = false;
     state.listSweepTriedCount = 0;
+    state.sameTopicRepeatCount = 0;
+    state.lastCountedTopicId = '';
     state.running = true;
     state.consecutiveFailures = 0;
     state.topicsSinceRest = 0;
@@ -1855,6 +1948,7 @@
       delete skippedTopics[key];
     }
     state.listSweepTriedCount = 0;
+    state.sameTopicRepeatCount = 0;
     state.pendingTopicId = '';
     state.listPathIndex = 0;
     state.listUrl = '';
