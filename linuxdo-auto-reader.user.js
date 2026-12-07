@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.8.3
-// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
+// @version      1.9.0
+// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
 // @run-at       document-start
@@ -34,6 +34,11 @@
     scrollIntervalMaxMs: 1100,
     scrollPassesMin: 2,
     scrollPassesMax: 8,
+    deepReadStepMinMs: 900,
+    deepReadStepMaxMs: 1500,
+    deepReadLoadWaitMs: 1800,
+    deepReadMaxPasses: 80,
+    deepReadMaxDurationMs: 180000,
     preClickMinMs: 800,
     preClickMaxMs: 2200,
     restEveryTopics: 15,
@@ -66,7 +71,7 @@
     maxVisited: 800,
     skippedTtlMs: 12 * 60 * 60 * 1000,
     maxLogs: 8,
-    version: '1.8.3',
+    version: '1.9.0',
     updateCheckUrls: [
       'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
       'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
@@ -157,6 +162,7 @@
   let waitInputEl;
   let waitHintEl;
   let listModeEl;
+  let deepReadToggleEl;
   let themeToggleEl;
   let collapseToggleEl;
   let checkUpdateBtnEl;
@@ -173,6 +179,7 @@
     return {
       running: false,
       listMode: CONFIG.defaultListMode,
+      deepRead: false,
       listPathIndex: 0,
       listSweepTriedCount: 0,
       listUrl: '',
@@ -260,6 +267,7 @@
     if (typeof state.running !== 'boolean') state.running = false;
     const validModes = ['auto', ...CONFIG.listPaths];
     if (!validModes.includes(state.listMode)) state.listMode = CONFIG.defaultListMode;
+    if (typeof state.deepRead !== 'boolean') state.deepRead = false;
     if (typeof state.listPathIndex !== 'number' || !Number.isFinite(state.listPathIndex) || state.listPathIndex < 0) {
       state.listPathIndex = 0;
     }
@@ -1548,6 +1556,12 @@
       updateStatus(`后台浏览帖子 ${topicId}，停留 ${formatWaitMs(actualWaitMs)}`);
       if (!(await wait(actualWaitMs, epoch))) return false;
       window.scrollTo({ top: scrollableHeight, behavior: 'auto' });
+    } else if (state.deepRead) {
+      const deepReadOk = await deepReadTopic(topicId, epoch);
+      if (!deepReadOk || !isRunActive(epoch)) return false;
+      const settleMs = Math.min(computeJitteredWaitMs(state.reviewWaitMs), 2500);
+      updateStatus(`深读完成 ${topicId}，准备返回列表`);
+      if (!(await wait(settleMs, epoch))) return false;
     } else {
       window.scrollTo({ top: 0, behavior: 'auto' });
       if (!(await wait(randomInt(250, 500), epoch))) return false;
@@ -1586,6 +1600,57 @@
     saveState();
     syncUi();
     return true;
+  }
+
+  async function deepReadTopic(topicId, epoch) {
+    const startedAt = Date.now();
+    let stagnantCount = 0;
+    let pass = 0;
+
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    if (!(await wait(randomInt(300, 550), epoch))) return false;
+
+    while (isRunActive(epoch) && pass < CONFIG.deepReadMaxPasses) {
+      if (Date.now() - startedAt >= CONFIG.deepReadMaxDurationMs) {
+        addLog(`帖子 ${topicId} 深读达单帖时长上限，结束本帖`);
+        break;
+      }
+      if (await abortIfGateDetected(epoch)) return false;
+
+      pass += 1;
+      if (pass % 5 === 0) {
+        renewLockIfOwned();
+      }
+
+      const totalHeight = document.documentElement.scrollHeight;
+      const step = Math.max(480, Math.floor(window.innerHeight * 0.85));
+      const maxTop = Math.max(0, totalHeight - window.innerHeight);
+      const nextTop = Math.min(maxTop, window.scrollY + step);
+      window.scrollTo({ top: nextTop, behavior: 'auto' });
+      updateStatus(`深读帖子 ${topicId}（第 ${pass} 屏）`);
+
+      const atBottom = nextTop >= maxTop - 24;
+      const pauseMs = atBottom
+        ? CONFIG.deepReadLoadWaitMs
+        : randomInt(CONFIG.deepReadStepMinMs, CONFIG.deepReadStepMaxMs);
+      if (!(await wait(pauseMs, epoch))) return false;
+
+      const updatedHeight = document.documentElement.scrollHeight;
+      if (atBottom) {
+        if (updatedHeight - totalHeight >= 40) {
+          stagnantCount = 0;
+        } else {
+          stagnantCount += 1;
+          if (stagnantCount >= 2) {
+            break;
+          }
+        }
+      } else {
+        stagnantCount = 0;
+      }
+    }
+
+    return isRunActive(epoch);
   }
 
   function computeJitteredWaitMs(baseWaitMs) {
@@ -1983,6 +2048,17 @@
     syncUi();
   }
 
+  function setDeepRead(enabled) {
+    const next = Boolean(enabled);
+    if (next === state.deepRead) return;
+    state.deepRead = next;
+    const text = next ? '已开启长帖深读（连续下拉刷楼层）' : '已关闭长帖深读';
+    updateStatus(text);
+    addLog(text);
+    saveState();
+    syncUi();
+  }
+
   function setReviewWaitMs(rawValue) {
     const parsedSeconds = Number.parseInt(String(rawValue), 10);
     const nextValue = Number.isFinite(parsedSeconds)
@@ -2221,6 +2297,7 @@
     if (visitedEl) visitedEl.textContent = String(visited.size);
     if (waitInputEl) waitInputEl.value = String(Math.round(state.reviewWaitMs / 1000));
     if (listModeEl) listModeEl.value = state.listMode;
+    if (deepReadToggleEl) deepReadToggleEl.checked = Boolean(state.deepRead);
     if (waitHintEl) {
       waitHintEl.textContent = `当前基准 ${formatWaitMs(state.reviewWaitMs)}（实际含随机防风控浮动）`;
     }
@@ -2472,6 +2549,12 @@
           max-width: 162px;
           font-size: 12px;
         }
+        #${CONFIG.panelId} input[type="checkbox"] {
+          width: 16px;
+          height: 16px;
+          accent-color: var(--panel-accent-strong);
+          cursor: pointer;
+        }
         #${CONFIG.panelId} input[type="number"]:focus,
         #${CONFIG.panelId} select:focus {
           border-color: var(--panel-accent-strong);
@@ -2610,6 +2693,10 @@
                 <option value="/latest">仅最新 (/latest)</option>
               </select>
             </div>
+            <div class="field-row">
+              <label for="ld-auto-reader-deep-read">长帖深读（连续刷楼层）</label>
+              <input id="ld-auto-reader-deep-read" data-role="deep-read" type="checkbox" />
+            </div>
             <div class="hint" data-role="wait-hint"></div>
           </div>
         </div>
@@ -2643,6 +2730,7 @@
     waitInputEl = panel.querySelector('[data-role="wait-input"]');
     waitHintEl = panel.querySelector('[data-role="wait-hint"]');
     listModeEl = panel.querySelector('[data-role="list-mode"]');
+    deepReadToggleEl = panel.querySelector('[data-role="deep-read"]');
     themeToggleEl = panel.querySelector('[data-role="theme"]');
     collapseToggleEl = panel.querySelector('[data-role="collapse"]');
     checkUpdateBtnEl = panel.querySelector('[data-role="check-update"]');
@@ -2704,6 +2792,12 @@
     if (listModeEl) {
       listModeEl.addEventListener('change', () => {
         setListMode(listModeEl.value);
+      });
+    }
+
+    if (deepReadToggleEl) {
+      deepReadToggleEl.addEventListener('change', () => {
+        setDeepRead(deepReadToggleEl.checked);
       });
     }
 
