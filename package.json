@@ -1,0 +1,16 @@
+{
+  "name": "linuxdo-auto-reader",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Linux.do Auto Reader userscript with modular architecture, cross-tab Web Locks, Shadow DOM dashboard, and unit/E2E tests.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/check.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:e2e": "node tests/e2e.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

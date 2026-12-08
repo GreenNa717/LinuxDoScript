@@ -1,124 +1,90 @@
 # Linux.do Auto Reader
 
-一个用于 [linux.do](https://linux.do/) 的油猴（Userscript）脚本，支持自动扫描未读列表、浏览与深读帖子、防风控冷却恢复、跨标签页主备协同以及 Cloudflare 验证框架内自动点击，并在页面右下角提供可折叠、可拖拽的数据看板。
+一个用于 [linux.do](https://linux.do/) 的油猴（Userscript）脚本，支持自动扫描未读列表、浏览与长帖深读、防风控冷却恢复、跨标签页 Web Locks 原子互斥协同、Shadow DOM 悬浮数据看板以及跨站隔离的 Cloudflare 验证框架辅助点击。
+
+## 项目结构
+
+源码采用零外部依赖的 ES Module 模块化拆分，构建后输出单文件 [`linuxdo-auto-reader.user.js`](./linuxdo-auto-reader.user.js) 以兼容油猴生态的 `@updateURL` / `@downloadURL` 安装与更新机制：
+
+- [`src/meta.js`](./src/meta.js)：脚本头元数据、全局配置项与选择器常量
+- [`src/utils.js`](./src/utils.js)：通用工具函数与 `requestAnimationFrame` 节流的 `waitFor` 观察器
+- [`src/storage.js`](./src/storage.js)：带异常保护的存储封装、日志延迟批量落盘、800 条 LRU 已读记录与跨标签进度重载
+- [`src/lock.js`](./src/lock.js)：跨标签页锁（优先使用 `navigator.locks` Web Locks API，不支持时降级 `localStorage` 租约锁并支持失锁退让）
+- [`src/cf-helper.js`](./src/cf-helper.js)：`challenges.cloudflare.com` 子框架辅助点击与顶层授权桥接
+- [`src/discourse.js`](./src/discourse.js)：Discourse 列表轮换、公告栏安全过滤、SPA 路由跳转与普通/深读滚动策略
+- [`src/updater.js`](./src/updater.js)：基于 HTTP `Range` 优先的头部元数据更新检测与版本比对
+- [`src/panel.js`](./src/panel.js)：基于开放式 `Shadow DOM` 样式隔离的可折叠、可拖拽数据看板
+- [`src/runner.js`](./src/runner.js)：主循环调度、看门狗、风控冷却与跨标签生命周期联动
+- [`src/main.js`](./src/main.js)：入口环境分流与严格非目标站点隔离门控
+- [`scripts/build.mjs`](./scripts/build.mjs) / [`scripts/check.mjs`](./scripts/check.mjs)：零依赖打包与一致性校验脚本
+- [`tests/`](./tests/)：`node:test` 单元测试集与本地 HTTPS + 无头 Chrome 端到端测试（`tests/e2e.mjs`）
 
 ## 功能特性
 
-- **多列表自动轮换**：默认开启智能轮换（`/unseen` → `/new` → `/unread`），也可在看板切换为指定列表（含 `/latest`）；位于其他页面时会自动跳回目标列表。
-- **SPA 无刷新切换与自动兜底**：优先通过页面导航点击、Discourse 路由（`router.transitionTo` / `Discourse.URL.routeTo`）、链接委托与 `history.back()` 无刷新返回，失败时自动兜底整页跳转；每连续 40 次 SPA 循环自动整页刷新一次释放内存。
+- **多列表自动轮换**：默认开启智能轮换（`/unseen` → `/new` → `/unread`），也可在看板切换为指定列表（含 `/latest`）；位于非列表页时会自动跳转回目标列表。
+- **SPA 无刷新切换与安全过滤**：优先通过页面导航、Discourse 路由（`router.transitionTo` / `Discourse.URL.routeTo`）、链接委托与 `history.back()` 返回，失败时兜底整页跳转；严格过滤 `.global-notice` 等全站公告与非列表路径链接，避免误入准则/条款等页面；每连续 40 次 SPA 循环自动整页刷新一次释放内存。
 - **普通浏览与长帖深读**：
-  - 默认模式：进入帖子后等待正文渲染，按页面高度自适应分步（2–8 步）滚动到底部，并在带随机抖动的停留时间后返回列表。
-  - 长帖深读（看板开关，默认关闭）：以约 0.9–1.5 秒/屏持续下滑触发 Discourse 懒加载并刷已读楼层，直到连续 2 次触底高度不再增长或达到单帖上限（80 屏 / 3 分钟）。
-- **防风控节奏与异常自愈**：
-  - 停留时间（实际为基准的 0.85–1.35 倍）、滚动节奏、点击前等待与每 15 篇间歇休息（10–20 秒）均带随机抖动；后台标签页自动合并等待以降低浏览器定时器节流影响。
-  - 遇到话题加载失败时优先页内点击重试，连续失败 2 次加入 12 小时临时跳过名单；列表暂无新帖时 45–75 秒后刷新重扫；遇到 429 限流自动冷却 3–6 分钟、连续失败 10 次冷却 3 分钟后自动恢复；仅在登录失效时安全停机。
-- **Cloudflare 人机验证协同**：验证框架与顶层页面通过来源校验的双向 `postMessage` 协同，自动点击 closed shadow root 内的复选框并模拟坐标化指针/点击序列；自动点击无效或遇到托管式挑战时自动等待人工完成，验证通过后无需重新点按即可续跑。
-- **跨标签页互斥锁**：多开 Linux.do 标签页时通过租约锁自动主备协同，避免并发刷帖触发风控与状态覆盖。
-- **版本更新与悬浮看板**：支持每 6 小时自动检测或手动点击检查更新，可配置每篇停留秒数（1–60 秒）、深浅主题切换、折叠/展开、拖拽定位（自动限制在视口内并记忆位置）以及统计和最近日志查看。
+  - 默认模式：按页面高度分 2–8 步滚动到底部，并在带随机抖动（0.85–1.35 倍）的停留时间后返回。
+  - 长帖深读（看板开关，默认关闭）：以约 0.9–1.5 秒/屏持续下拉触发 Discourse 懒加载并刷已读楼层，连续 2 次触底高度不再增长或达到上限（80 屏 / 3 分钟）后结束。
+- **跨标签页原子互斥与进度同步**：优先使用 `navigator.locks` 保证单标签页运行；当主控标签页释放或关闭时，备用标签页接管前会先从存储重载最新 `visited`、`skippedTopics` 与 `totalViewed` 等状态，避免旧内存覆盖已刷进度；运行中失锁会立即中止当前轮次并切回待命。
+- **防风控节奏与异常自愈**：每 15 篇随机休息 10–20 秒；话题加载异常优先页内重试，连续失败 2 次记入 12 小时跳过名单；列表空载 45–75 秒重扫；429 限流冷却 3–6 分钟、连续异常 10 次冷却 3 分钟后自动恢复；仅在登录失效时安全停机。
+- **更新检测与 Shadow DOM 看板**：优先通过 `Range: bytes=0-3071` 拉取仓库源文件头部比对 `@version`（不支持时自动回退全文拉取）；看板使用 `Shadow DOM` 隔离宿主 CSS，支持自定义停留秒数（1–60 秒）、主题切换、折叠、拖拽定位、日志查看与一键重置。
 
 ## 安装方式
 
 ### 方式一：直接从仓库 Raw 链接安装（推荐）
 
 1. 在浏览器中安装脚本管理器（推荐 Chrome / Edge + Tampermonkey，亦兼容 Violentmonkey、ScriptCat）。
-2. 打开以下链接，脚本管理器会自动弹出安装界面：
-   [linuxdo-auto-reader.user.js](https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js)
-3. 确认安装并保存。
+2. 打开链接安装：[linuxdo-auto-reader.user.js](https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js)。
+3. 确认安装并允许 `https://challenges.cloudflare.com/*` 域权限（仅用于 `linux.do` 下的人机验证辅助点击；拒绝后其它功能不受影响）。
 
 ### 方式二：本地手动导入
 
-1. 打开仓库中的 [`linuxdo-auto-reader.user.js`](./linuxdo-auto-reader.user.js)。
-2. 将完整内容复制到脚本管理器的新建脚本中并保存。
+复制 [`linuxdo-auto-reader.user.js`](./linuxdo-auto-reader.user.js) 完整内容至脚本管理器新建脚本并保存。脚本以 `@run-at document-start` + `@sandbox raw` 运行，更新后请刷新或重开 `linux.do` 页面。
 
-### 权限与运行前提
-
-- 首次启用或更新时，若脚本管理器提示新增 `https://challenges.cloudflare.com/*` 域权限，请允许该权限。该权限仅用于在 Cloudflare 验证框架内尝试自动点击；拒绝后其它浏览功能不受影响，但人机验证自动点击将失效。
-- 脚本配置了 `@run-at document-start` 与 `@sandbox raw`。更新脚本后请确认管理器已加载最新版本并刷新或重开 `linux.do` 页面。
-
-## 看板与使用说明
-
-打开 [https://linux.do/](https://linux.do/) 后，页面右下角会出现 `Linux.do 浏览看板`：
+## 看板与能力边界说明
 
 | 控件 / 功能 | 说明 |
 | --- | --- |
-| `开始` / `停止` | 启动或暂停自动浏览；暂停后会保留当前统计与设置 |
-| `每篇停留秒数` | 设置单篇基础停留时间，限制在 `1`–`60` 秒（默认 `5` 秒），实际运行时含防风控浮动 |
-| `列表扫描模式` | 支持 `智能轮换`（`/unseen` → `/new` → `/unread`）或单独锁定 `/unseen`、`/new`、`/unread`、`/latest` |
-| `长帖深读（连续刷楼层）` | 开启后适合快速刷高 `posts_read_count` 与阅读时长；关闭时适合快速切换不同帖子刷高 `topics_entered` |
-| `折叠` / `展开` | 收起统计、设置与操作区，仅保留看板标题栏 |
-| `切到浅色` / `切到深色` | 切换看板主题并持久化保存 |
-| 拖拽头部 | 按住看板头部空白区域拖动位置，自动约束在窗口可见范围内并记忆坐标 |
-| `重置` | 清空已记录帖子 ID、跳过名单、累计浏览数、日志与待处理状态（不影响账号数据） |
-| `检查更新` | 手动拉取仓库最新脚本元数据比对版本；发现新版本时可选择 `立即更新` 或 `暂不更新` |
+| `开始` / `停止` | 启动或暂停自动浏览 |
+| `每篇停留秒数` | 设置单篇基础停留时间（`1`–`60` 秒，默认 `5` 秒），实际运行时带随机浮动 |
+| `列表扫描模式` | `智能轮换`（`/unseen` → `/new` → `/unread`）或单列表锁定 |
+| `长帖深读（连续刷楼层）` | 开启适合刷 `posts_read_count` 与阅读时长；关闭适合快速切换主题刷 `topics_entered` |
+| `折叠` / `切到浅色(深色)` | 收起面板或切换主题 |
+| 拖拽头部 | 移动面板位置并约束在视口内自动记忆 |
+| `重置` | 清空本地已读记录、跳过名单、统计与日志 |
+| `检查更新` | 检查 GitHub 最新版本号并提供 `立即更新` / `暂不更新` |
 
-> **Discourse 指标说明**：在 Discourse 中，“已读帖子数（`posts_read_count`）”同时计入主楼与每条评论楼层，而“浏览的话题数（`topics_entered`）”按不同主题数单独统计。可根据目标选择是否勾选 `长帖深读`。
+**已知边界与说明**：
+- **后台标签页限制**：Chrome/Chromium 会对后台标签页的定时器（`setTimeout`）进行最小 1000ms 节流，且 Discourse 阅读心跳本身依赖页面可见性/焦点状态；为避免后台单篇耗时卡死，后台标签页会自动退化为简化滚动与等待（不执行长帖连续刷楼层）。如需精确提升阅读时长与楼层数，请保持运行标签页处于前台可见状态。
+- **Cloudflare 验证限制**：验证框架内脚本在 `document-start` 优先校验 `location.ancestorOrigins` / `document.referrer`，**在任何非 `linux.do` 站点嵌入 Turnstile 时会立即静默退出**，不读取存储、不注入原型钩子、不发送消息。在 `linux.do` 验证等待期间，脚本会尝试模拟坐标渐进指针序列与 `toString()` 签名伪装以点击复选框，但遇到基于浏览器风控评分或交互轨迹熵的托管式挑战时仍可能需要人工点击一次，通过后脚本会自动续跑。
 
-## Cloudflare 人机验证自动点击
+## 本地存储与隐私
 
-Cloudflare Turnstile 会将验证 iframe 放在 closed shadow root 中，iframe 内部的复选框同样位于 closed shadow root，且监听器会校验点击事件的 `isTrusted`。脚本采用三段式协同处理：
+脚本不上传任何浏览记录、Cookie 或账号信息。仅在周期检查（每 6 小时最多一次）或手动点击 `检查更新` 时请求本仓库公开源文件头部用于版本比对。本地在 `linux.do` 域名下维护以下键值（异常时依次降级 `sessionStorage` 与内存缓存）：
 
-1. 验证框架脚本在 `document-start` 阶段钩住 `Element.prototype.attachShadow` 保存 closed shadow root 引用，并钩住 `EventTarget.prototype.addEventListener` 在自动点击派发期间兼容可信事件检查。
-2. 验证框架每 2 秒向父页面发送 `challenge-frame-hello`；`linux.do` 顶层页面记录 `event.source`，仅在处于验证等待状态时回发带来源校验的 `click-challenge` 授权（单次授权有效期 20 秒，顶层每 2.5 秒轮询发送，最多持续 48 轮约 2 分钟）。
-3. 收到授权后，框架脚本在捕获到的 shadow root 中定位复选框，按控件坐标依次派发 `pointerover` / `pointerenter` / `pointermove` / `pointerdown` / `mousedown` / `pointerup` / `mouseup` / `click` 序列（未勾选时尝试点击关联 `label`），并将 `clicked` 与点击 2.5 秒后的 `checked` 状态回传看板。若首次点击发生在处理器就绪前，后续授权会复位复选框并重试（每 3 秒最多 8 次）。
+- `ld-auto-reader-state`：运行状态、扫描模式、深读开关、停留设置、UI 偏好、冷却/等待状态及最近日志
+- `ld-auto-reader-visited`：已读帖子 ID（最多 800 条，LRU 淘汰）
+- `ld-auto-reader-skipped`：异常帖子临时跳过名单（12 小时 TTL）
+- `ld-auto-reader-lock`：跨标签页租约锁辅助心跳（配合 `navigator.locks` 使用）
 
-限制与预期：
+## 开发与测试
 
-- 必须授予 `https://challenges.cloudflare.com/*` 权限，且以 `document-start` + 页面上下文（Tampermonkey 默认 `raw` 模式）注入；若被强制隔离沙箱，原型钩子将无法作用于验证框架。
-- Cloudflare 的托管式挑战可能校验真实鼠键轨迹或浏览器风控评分；此时即使合成事件被监听器接收也可能被风控重置，看板会提示手动点击一次。
-- 自动点击仅在确认顶层祖先站点为 `linux.do` 且处于验证等待期间触发（`document-start` 先校验 `location.ancestorOrigins` / `document.referrer`）；在其它网站嵌入 Cloudflare 验证框时脚本会直接退出，不会注入任何原型钩子、读取本地存储或发送消息，避免干扰其它站点的 Cloudflare 验证。
-
-## 本地存储与隐私说明
-
-脚本不会上传任何个人数据或浏览记录，无远程统计、Token、Cookie 或账号信息采集。仅在自动周期检测（每 6 小时最多一次）或手动点击 `检查更新` 时，向本项目的 GitHub 源文件拉取头部元数据以比对版本号。
-
-脚本在 `linux.do` 站点存储中保存以下本地键（写入失败时依次降级至 `sessionStorage`、内存存储）：
-
-- `ld-auto-reader-state`：运行状态、列表模式、长帖深读开关、停留时间、主题、折叠状态、面板位置、列表地址、待处理帖子、累计浏览数、冷却/验证等待状态、更新检查记录与最近运行日志。
-- `ld-auto-reader-visited`：已浏览帖子 ID 列表，最多保留 800 条（LRU 淘汰）。
-- `ld-auto-reader-skipped`：加载异常跳过的帖子临时冷却名单（12 小时 TTL 自动清理）。
-- `ld-auto-reader-lock`：跨标签页主控互斥租约锁（25 秒 TTL）。
-
-## 常见问题
-
-### 为什么脚本没有自动打开帖子？
-
-可能原因：
-
-- 另一个 `linux.do` 标签页正在持有主控锁运行（当前页看板会提示“待命中”）。
-- 脚本正处于 429 限流冷却、连续失败冷却或人机验证等待中。
-- 当前账号在目标列表下暂无未浏览/未读帖子（看板会提示多少秒后刷新重扫）。
-- Linux.do 页面结构变化导致帖子选择器未命中，或脚本管理器未启用。
-
-### 为什么 Cloudflare 验证没有自动通过？
-
-可根据看板日志定位具体阶段：
-
-- `已连接 Cloudflare 验证框架`：验证框架已上报（若附带“事件钩子未生效”，说明当前脚本管理器沙箱隔离了页面原型）。
-- `已向 1 个 Cloudflare 验证框架发送自动点击请求`：顶层授权已发出。
-- `已在 Cloudflare 验证框架内自动点击人机验证（…）`：框架内已点击并回报状态。
-- `点击后 2.5 秒复选框 checked=true/false`：若先 `true` 后 `false`，通常表示被 Cloudflare 风控重置，需手动点击一次。
-- `再次点击后复选框已勾选`：首次点击未生效后重试成功。
-- `验证框架内未找到复选框`：验证形态不是复选框（如托管等待页）或结构变化，等待自动通过或手动完成即可。
-
-验证通过后无需重新点击 `开始`，脚本会自动恢复浏览。
-
-### 为什么浏览数量没有增加？
-
-累计浏览数仅在成功进入目标帖子并完成阅读流程后递增，避免点击失败、页面错误或验证拦截时误计数。
-
-### 为什么面板位置没有恢复？
-
-仅在手动拖拽过看板后才会记录坐标；未拖拽时默认固定在视口右下角。
-
-## 开发检查
-
-可使用 Node.js 对脚本进行基础语法校验：
+要求 Node.js `>= 20.0.0`（零外部 npm 依赖）：
 
 ```bash
-node --check linuxdo-auto-reader.user.js
-```
+# 1. 从 src/ 重新构建单文件脚本并校验语法
+npm run build
 
-完整运行效果需在已登录 Linux.do 的浏览器中配合脚本管理器验证。
+# 2. 校验源码语法与打包产物是否同步（CI 同款检查）
+npm run check
+
+# 3. 运行单元测试（存储、LRU、Web Locks、公告过滤、rAF 节流、Range 更新、CF 隔离与签名）
+npm test
+
+# 4. 运行本地无头 Chrome + HTTPS 端到端测试（需要本机安装 Chrome/Chromium 与 OpenSSL）
+npm run test:e2e
+```
 
 ## 免责声明
 
