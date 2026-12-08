@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      1.9.1
+// @version      1.9.2
 // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页互斥、Cloudflare 人机验证自动识别与验证框架内点击（兼容 closed shadow root）、可恢复风控/限流自动冷却续跑、自适应阅读滚动、话题加载失败自动跳过、SPA 无刷新跳转、版本更新检测与数据看板。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
@@ -71,7 +71,7 @@
     maxVisited: 800,
     skippedTtlMs: 12 * 60 * 60 * 1000,
     maxLogs: 8,
-    version: '1.9.1',
+    version: '1.9.2',
     updateCheckUrls: [
       'https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js',
       'https://github.com/GreenNa717/LinuxDoScript/raw/refs/heads/main/linuxdo-auto-reader.user.js',
@@ -99,7 +99,18 @@
   const TOPIC_POST_SELECTOR = '.topic-post, #post_1, .post-stream';
   const TOPIC_ERROR_SELECTOR = '.topic-error, .not-found-topic';
   const TOPIC_ERROR_TEXT_RE = /无法加载该话题|可能是由于连接问题|couldn't load that topic|unable to load/i;
-  const SHOW_MORE_SELECTOR = '.show-more a, .show-more button, .alert.alert-info a, .alert.alert-info button, button.show-more, .topic-list-bottom button';
+  const SHOW_MORE_SELECTORS = [
+    '.show-more.has-topics a',
+    '.show-more.has-topics button',
+    '.show-more.has-topics .alert.alert-info',
+    '#list-area .show-more a',
+    '#list-area .show-more button',
+    '#list-area .show-more .alert.alert-info',
+    '.list-container .show-more a',
+    '.list-container .show-more button',
+    'button.show-more',
+  ];
+  const NON_LIST_CONTAINER_SELECTOR = '.global-notice, [id*="global-notice"], .alert-global-notice, #banner, .banner-box, header, nav, footer';
   const CHALLENGE_SELECTORS = [
     '#challenge-running',
     '#challenge-form',
@@ -1359,6 +1370,7 @@
       links = await tryLoadMoreTopics(epoch);
       if (!isRunActive(epoch)) return false;
       if (await abortIfGateDetected(epoch)) return false;
+      if (!isListPage() || isTopicPage()) return false;
     }
 
     if (links.length === 0) {
@@ -1436,26 +1448,56 @@
     return false;
   }
 
+  function isSafeShowMoreControl(el) {
+    if (!el || !isVisible(el)) return false;
+    if (el.closest && el.closest(NON_LIST_CONTAINER_SELECTOR)) return false;
+    if (el.tagName === 'A') {
+      const rawHref = (el.getAttribute('href') || '').trim();
+      if (!rawHref || rawHref === '#' || rawHref.startsWith('javascript:')) {
+        return true;
+      }
+      try {
+        const parsed = new URL(rawHref, location.origin);
+        return parsed.origin === location.origin && isValidListUrl(parsed.href) && !getTopicId(parsed.href);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function findShowMoreControl() {
+    for (const selector of SHOW_MORE_SELECTORS) {
+      for (const el of document.querySelectorAll(selector)) {
+        if (isSafeShowMoreControl(el)) return el;
+      }
+    }
+    return null;
+  }
+
   async function tryLoadMoreTopics(epoch) {
-    const showMoreBtn = document.querySelector(SHOW_MORE_SELECTOR);
-    if (showMoreBtn && isVisible(showMoreBtn)) {
+    if (!isListPage() || isTopicPage()) return [];
+
+    const showMoreBtn = findShowMoreControl();
+    if (showMoreBtn) {
       addLog('尝试加载顶部新话题提示');
       showMoreBtn.click();
-      await waitFor(() => collectTopicLinks().length > 0, 5000, epoch);
-      if (!isRunActive(epoch)) return [];
+      await waitFor(() => collectTopicLinks().length > 0 || !isListPage() || isTopicPage(), 5000, epoch);
+      if (!isRunActive(epoch) || !isListPage() || isTopicPage()) return [];
       const afterBanner = collectTopicLinks();
       if (afterBanner.length > 0) return afterBanner;
     }
 
+    if (!isListPage() || isTopicPage()) return [];
     const beforeCount = queryTopicLinks().length;
     window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
     addLog('列表底部滚动加载更多');
     await waitFor(
-      () => collectTopicLinks().length > 0 || queryTopicLinks().length > beforeCount,
+      () => collectTopicLinks().length > 0 || queryTopicLinks().length > beforeCount || !isListPage() || isTopicPage(),
       6000,
       epoch,
     );
-    if (!isRunActive(epoch)) return [];
+    if (!isRunActive(epoch) || !isListPage() || isTopicPage()) return [];
     return collectTopicLinks();
   }
 
@@ -1905,6 +1947,7 @@
     for (const selector of TOPIC_LINK_SELECTORS) {
       for (const link of document.querySelectorAll(selector)) {
         if (!isVisible(link)) continue;
+        if (link.closest && link.closest(NON_LIST_CONTAINER_SELECTOR)) continue;
         const id = getTopicId(link.href);
         if (!id || unique.has(id)) continue;
         unique.set(id, link);
@@ -1917,6 +1960,7 @@
   function getTopicId(url) {
     try {
       const parsed = new URL(url, location.origin);
+      if (parsed.origin !== location.origin) return '';
       const match = parsed.pathname.match(/^\/t\/[^/]+\/(\d+)(?:\/|$)/);
       return match ? match[1] : '';
     } catch {
