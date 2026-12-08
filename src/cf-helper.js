@@ -48,6 +48,8 @@ export function createFrameChallengeHelper(pageWindow) {
   let frameNoWidgetLogged = false;
   let helloTimerId = null;
   let docObserver = null;
+  let clickInFlight = false;
+  const shadowObservers = [];
   const frameShadowRoots = [];
   const frameClickRecords = new WeakMap();
   const maskedNativeStrings = new WeakMap();
@@ -176,12 +178,13 @@ export function createFrameChallengeHelper(pageWindow) {
   function watchFrameShadowRoot(shadow) {
     if (!shadow || frameShadowRoots.includes(shadow)) return;
     frameShadowRoots.push(shadow);
-    tryClickChallengeCheckbox();
+    void tryClickChallengeCheckbox();
     try {
       const observer = new pageWindow.MutationObserver(() => {
-        tryClickChallengeCheckbox();
+        void tryClickChallengeCheckbox();
       });
       observer.observe(shadow, { childList: true, subtree: true });
+      shadowObservers.push(observer);
     } catch {
       // 忽略不可观察的阴影根
     }
@@ -263,8 +266,16 @@ export function createFrameChallengeHelper(pageWindow) {
     return null;
   }
 
-  function dispatchTrustedClick(element) {
-    frameSpoofTrusted = true;
+  function pauseFrameStep(ms) {
+    const timerFn = pageWindow.setTimeout || setTimeout;
+    return new Promise((resolve) => timerFn(resolve, ms));
+  }
+
+  function jitterDelay(minMs, maxMs) {
+    return Math.floor(minMs + Math.random() * (maxMs - minMs + 1));
+  }
+
+  async function dispatchTrustedClick(element) {
     try {
       const rect = element.getBoundingClientRect();
       const targetWidth = Math.min(rect.width || 0, 300);
@@ -297,11 +308,15 @@ export function createFrameChallengeHelper(pageWindow) {
       const MouseCtor = pageWindow.MouseEvent;
       const fire = (type, Ctor, cx, cy, overrides = {}) => {
         if (typeof Ctor !== 'function') return false;
+        // 仅在同步派发单个合成事件期间开启标志，绝不跨越异步等待
+        frameSpoofTrusted = true;
         try {
           element.dispatchEvent(new Ctor(type, buildEventInit(cx, cy, overrides)));
           return true;
         } catch {
           return false;
+        } finally {
+          frameSpoofTrusted = false;
         }
       };
 
@@ -310,31 +325,34 @@ export function createFrameChallengeHelper(pageWindow) {
         const approachY = Math.max(0, clientY - Math.round(4 + Math.random() * 8));
         fire('pointerover', PointerCtor, approachX, approachY);
         fire('pointerenter', PointerCtor, approachX, approachY, { bubbles: false });
+        await pauseFrameStep(jitterDelay(15, 35));
         fire('pointermove', PointerCtor, Math.round((approachX + clientX) / 2), Math.round((approachY + clientY) / 2));
+        await pauseFrameStep(jitterDelay(15, 30));
         fire('pointermove', PointerCtor, clientX, clientY);
+        await pauseFrameStep(jitterDelay(12, 25));
         fire('pointerdown', PointerCtor, clientX, clientY, { buttons: 1 });
       }
       fire('mousedown', MouseCtor || PointerCtor, clientX, clientY, { buttons: 1 });
+      await pauseFrameStep(jitterDelay(35, 75));
       if (PointerCtor) {
         fire('pointerup', PointerCtor, clientX, clientY);
       }
       fire('mouseup', MouseCtor || PointerCtor, clientX, clientY);
       return fire('click', PointerCtor || MouseCtor, clientX, clientY);
     } catch {
-      return false;
-    } finally {
       frameSpoofTrusted = false;
+      return false;
     }
   }
 
-  function clickChallengeControl(input) {
+  async function clickChallengeControl(input) {
     let target = 'input';
-    dispatchTrustedClick(input);
+    await dispatchTrustedClick(input);
     if (!input.checked) {
       const label = findChallengeLabel(input);
       if (label) {
         target = 'label';
-        dispatchTrustedClick(label);
+        await dispatchTrustedClick(label);
       }
     }
     return { target, checked: Boolean(input.checked) };
@@ -374,8 +392,8 @@ export function createFrameChallengeHelper(pageWindow) {
     }
   }
 
-  function tryClickChallengeCheckbox() {
-    if (!frameAuthorizedUntil || Date.now() > frameAuthorizedUntil) return;
+  async function tryClickChallengeCheckbox() {
+    if (clickInFlight || !frameAuthorizedUntil || Date.now() > frameAuthorizedUntil) return;
 
     const inputs = collectFrameCheckboxInputs();
     if (inputs.length === 0) {
@@ -405,15 +423,20 @@ export function createFrameChallengeHelper(pageWindow) {
       }
     }
 
-    const result = clickChallengeControl(input);
-    postChallengeFrameStatus('clicked', {
-      target: result.target,
-      checked: Boolean(input.checked),
-      aria: input.getAttribute ? String(input.getAttribute('aria-label') || '') : '',
-      inputVisible: isVisible(input, pageWindow),
-      attempt: record.count,
-    });
-    scheduleFrameClickStateReport(input);
+    clickInFlight = true;
+    try {
+      const result = await clickChallengeControl(input);
+      postChallengeFrameStatus('clicked', {
+        target: result.target,
+        checked: Boolean(input.checked),
+        aria: input.getAttribute ? String(input.getAttribute('aria-label') || '') : '',
+        inputVisible: isVisible(input, pageWindow),
+        attempt: record.count,
+      });
+      scheduleFrameClickStateReport(input);
+    } finally {
+      clickInFlight = false;
+    }
   }
 
   function sendChallengeFrameHello() {
@@ -440,7 +463,7 @@ export function createFrameChallengeHelper(pageWindow) {
     frameParentOrigin = event.origin;
     frameAuthorizedUntil = Date.now() + CONFIG.frameAuthTtlMs;
     frameAuthorizedAt = Date.now();
-    tryClickChallengeCheckbox();
+    return tryClickChallengeCheckbox();
   }
 
   function start() {
@@ -462,7 +485,7 @@ export function createFrameChallengeHelper(pageWindow) {
     helloTimerId = intervalFn(sendChallengeFrameHello, CONFIG.frameHelloIntervalMs);
     try {
       docObserver = new pageWindow.MutationObserver(() => {
-        tryClickChallengeCheckbox();
+        void tryClickChallengeCheckbox();
       });
       docObserver.observe(pageWindow.document, { childList: true, subtree: true });
     } catch {
@@ -480,6 +503,15 @@ export function createFrameChallengeHelper(pageWindow) {
       docObserver.disconnect();
       docObserver = null;
     }
+    while (shadowObservers.length > 0) {
+      const obs = shadowObservers.pop();
+      try {
+        obs.disconnect();
+      } catch {
+        // 忽略
+      }
+    }
+    frameHelperStarted = false;
   }
 
   return {

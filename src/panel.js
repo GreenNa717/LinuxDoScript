@@ -14,6 +14,7 @@ export function createPanelController({
   onSetReviewWaitMs,
   onToggleTheme,
   getStandbyByLock,
+  getIsTabActive,
 }) {
   const { state, visited, saveState } = store;
 
@@ -37,6 +38,7 @@ export function createPanelController({
   let updateApplyBtnEl = null;
   let updateDismissBtnEl = null;
   let panelBodyEl = null;
+  let dragCleanup = null;
 
   function buildStyles() {
     return `
@@ -130,6 +132,7 @@ export function createPanelController({
       }
       .theme-btn,
       .collapse-btn {
+        font: inherit;
         border: 1px solid var(--panel-border);
         background: var(--panel-bg-soft);
         color: var(--panel-text);
@@ -138,7 +141,6 @@ export function createPanelController({
         cursor: pointer;
         white-space: nowrap;
         line-height: 1.2;
-        font: inherit;
       }
       :host([data-collapsed="true"]) .header {
         padding: 10px 12px;
@@ -305,6 +307,7 @@ export function createPanelController({
         color: var(--panel-muted);
       }
       .link-btn {
+        font-family: inherit;
         border: 1px solid var(--panel-border);
         background: var(--panel-bg-soft);
         color: var(--panel-text);
@@ -319,12 +322,12 @@ export function createPanelController({
         cursor: wait;
       }
       .action-btn {
+        font: inherit;
         border: 0;
         border-radius: 6px;
         padding: 10px 12px;
         cursor: pointer;
         font-weight: 700;
-        font: inherit;
       }
       .action-btn.primary {
         background: linear-gradient(135deg, var(--panel-accent), var(--panel-accent-strong));
@@ -532,6 +535,11 @@ export function createPanelController({
     window.addEventListener('pointermove', movePanel);
     window.addEventListener('pointerup', finishDrag);
     window.addEventListener('pointercancel', finishDrag);
+    dragCleanup = () => {
+      window.removeEventListener('pointermove', movePanel);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+    };
   }
 
   function applyTheme() {
@@ -555,7 +563,7 @@ export function createPanelController({
 
   function bindUiEvents() {
     toggleBtnEl.addEventListener('click', () => {
-      if (state.running) {
+      if (getIsTabActive()) {
         onStop();
       } else {
         onStart();
@@ -632,7 +640,8 @@ export function createPanelController({
   function syncUi() {
     if (!host) return;
 
-    if (toggleBtnEl) toggleBtnEl.textContent = state.running ? '停止' : '开始';
+    const tabActive = getIsTabActive();
+    if (toggleBtnEl) toggleBtnEl.textContent = tabActive ? '停止' : '开始';
     if (totalEl) totalEl.textContent = String(state.totalViewed);
     if (visitedEl) visitedEl.textContent = String(visited.size);
     if (waitInputEl) waitInputEl.value = String(Math.round(state.reviewWaitMs / 1000));
@@ -669,7 +678,7 @@ export function createPanelController({
       }
     }
 
-    const fallbackStatus = state.running
+    const fallbackStatus = tabActive
       ? getStandbyByLock()
         ? '待命中：其他标签页正在执行自动浏览'
         : state.waitingGateReason
@@ -681,7 +690,7 @@ export function createPanelController({
         ? `已停止：${state.lastStopReason}`
         : `已暂停，随时可继续 | 已浏览 ${state.totalViewed} 篇`;
     if (statusEl) {
-      statusEl.textContent = state.statusText || fallbackStatus;
+      statusEl.textContent = (tabActive ? state.statusText : '') || fallbackStatus;
     }
     renderLogs();
   }
@@ -706,8 +715,40 @@ export function createPanelController({
     return true;
   }
 
+  function unmount() {
+    window.removeEventListener('resize', keepPanelInViewport);
+    if (dragCleanup) {
+      dragCleanup();
+      dragCleanup = null;
+    }
+    if (host && host.parentNode) {
+      host.parentNode.removeChild(host);
+    }
+    host = null;
+    root = null;
+    toggleBtnEl = null;
+    statusEl = null;
+    logsEl = null;
+    totalEl = null;
+    visitedEl = null;
+    waitInputEl = null;
+    waitHintEl = null;
+    listModeEl = null;
+    deepReadToggleEl = null;
+    themeToggleEl = null;
+    collapseToggleEl = null;
+    checkUpdateBtnEl = null;
+    versionLabelEl = null;
+    updateBannerEl = null;
+    updateTextEl = null;
+    updateApplyBtnEl = null;
+    updateDismissBtnEl = null;
+    panelBodyEl = null;
+  }
+
   return {
     mount,
+    unmount,
     syncUi,
     updateStatus,
     renderLogs,

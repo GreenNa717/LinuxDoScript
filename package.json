@@ -1,6 +1,6 @@
 {
   "name": "linuxdo-auto-reader",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "type": "module",
   "description": "Linux.do Auto Reader userscript with modular architecture, cross-tab Web Locks, Shadow DOM dashboard, and unit/E2E tests.",

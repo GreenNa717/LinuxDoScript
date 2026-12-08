@@ -112,14 +112,35 @@ function indent(text, spaces) {
     .join('\n');
 }
 
+function renderUserscriptHeader(version) {
+  return `// ==UserScript==
+// @name         Linux.do Auto Reader
+// @namespace    https://linux.do/
+// @version      ${version}
+// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页原子互斥、Cloudflare 人机验证跨站隔离与框架内辅助点击、可恢复风控/限流自动冷却续跑、自适应阅读滚动、Shadow DOM 数据看板与增量更新检测。
+// @match        https://linux.do/*
+// @match        https://challenges.cloudflare.com/*
+// @run-at       document-start
+// @sandbox      raw
+// @updateURL    https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
+// @downloadURL  https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
+// @connect      raw.githubusercontent.com
+// @connect      github.com
+// @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
+// @grant        GM_info
+// @grant        unsafeWindow
+// ==/UserScript==`;
+}
+
 export async function buildBundle() {
-  const { USERSCRIPT_HEADER } = await import(pathToFileURL(path.join(SRC_DIR, 'meta.js')).href);
+  const { VERSION } = await import(pathToFileURL(path.join(SRC_DIR, 'meta.js')).href);
   const modules = collectModules(ENTRY_FILE).map(transformModule);
   const entryMod = modules[modules.length - 1];
   const libMods = modules.slice(0, -1);
 
   const chunks = [
-    normalizeLf(USERSCRIPT_HEADER).trim(),
+    renderUserscriptHeader(VERSION),
     '',
     '(function () {',
     "  'use strict';",

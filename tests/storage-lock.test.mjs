@@ -27,8 +27,22 @@ test('saveJson catches QuotaExceededError and returns false without throwing', (
   const storage = createSafeStorage(win);
   const ok = saveJson(storage, KEY_STATE, { totalViewed: 10 });
   assert.equal(ok, false);
-  // Memory cache still keeps the latest value safely
-  assert.deepEqual(loadJson(storage, KEY_STATE, null), { totalViewed: 10 });
+  // Memory fallback applies when backing throws
+  assert.equal(storage.getItem(KEY_STATE), null);
+});
+
+test('createSafeStorage.getItem does not return stale memory values after backing removeItem', () => {
+  const win = createMemoryWindow();
+  const storageA = createSafeStorage(win);
+  const storageB = createSafeStorage(win);
+
+  saveJson(storageA, KEY_LOCK, { tabId: 'tab-a', expiresAt: Date.now() + 10000 });
+  assert.deepEqual(loadJson(storageA, KEY_LOCK, null)?.tabId, 'tab-a');
+
+  // Another tab deletes the key in shared localStorage
+  storageB.removeItem(KEY_LOCK);
+  assert.equal(storageA.getItem(KEY_LOCK), null);
+  assert.equal(loadJson(storageA, KEY_LOCK, null), null);
 });
 
 test('normalizeStateObject clamps bounds and sanitizes malformed fields', () => {

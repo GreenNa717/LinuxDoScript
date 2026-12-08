@@ -29,9 +29,10 @@ test('isLinuxDoChallengeFrame allows only challenges.cloudflare.com iframes root
   assert.equal(isLinuxDoChallengeFrame(makeWin({ referrer: '' })), false);
 });
 
-test('createFrameChallengeHelper masks Function.prototype.toString and spoofs isTrusted only during click dispatch', () => {
+test('createFrameChallengeHelper masks Function.prototype.toString and spoofs isTrusted only during click dispatch', async () => {
   const listeners = new Map();
   const dispatched = [];
+  let shadowObserverDisconnected = false;
 
   function MockEvent(type) {
     this.type = type;
@@ -57,6 +58,13 @@ test('createFrameChallengeHelper masks Function.prototype.toString and spoofs is
     };
   }
   nativeAttachShadow.toString = () => 'function attachShadow() { [native code] }';
+
+  class MockMutationObserver {
+    observe() {}
+    disconnect() {
+      shadowObserverDisconnected = true;
+    }
+  }
 
   function nativeToString() {
     if (this === nativeToString) return 'function toString() { [native code] }';
@@ -99,7 +107,11 @@ test('createFrameChallengeHelper masks Function.prototype.toString and spoofs is
     MouseEvent: MockPointerEvent,
     screenX: 0,
     screenY: 0,
-    setTimeout: () => 0,
+    MutationObserver: MockMutationObserver,
+    setTimeout: (fn) => {
+      if (typeof fn === 'function') fn();
+      return 0;
+    },
     setInterval: () => 1,
     clearInterval: () => {},
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
@@ -162,13 +174,13 @@ test('createFrameChallengeHelper masks Function.prototype.toString and spoofs is
 
   // Forged origin click-challenge is ignored
   for (const fn of probeListeners.get('message') || []) {
-    fn({ origin: 'https://evil.test', data: { __ldAutoReader: 'click-challenge' } });
+    await fn({ origin: 'https://evil.test', data: { __ldAutoReader: 'click-challenge' } });
   }
   assert.equal(dispatched.length, 0);
 
-  // Authorized linux.do click-challenge triggers pointer + mouse + click with spoofed isTrusted
+  // Authorized linux.do click-challenge triggers staggered pointer + mouse + click with spoofed isTrusted
   for (const fn of probeListeners.get('message') || []) {
-    fn({ origin: 'https://linux.do', data: { __ldAutoReader: 'click-challenge' } });
+    await fn({ origin: 'https://linux.do', data: { __ldAutoReader: 'click-challenge' } });
   }
   assert.ok(dispatched.includes('pointermove'));
   assert.ok(dispatched.includes('pointerdown'));
@@ -177,4 +189,5 @@ test('createFrameChallengeHelper masks Function.prototype.toString and spoofs is
   assert.equal(observedTrustedOnClick, true);
   assert.equal(checkbox.checked, true);
   helper.stop();
+  assert.equal(shadowObserverDisconnected, true);
 });

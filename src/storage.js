@@ -25,9 +25,14 @@ export function createSafeStorage(win = typeof window !== 'undefined' ? window :
       if (backing) {
         try {
           const val = backing.getItem(key);
-          return val !== null ? val : (memory.has(key) ? memory.get(key) : null);
+          if (val === null) {
+            memory.delete(key);
+          } else {
+            memory.set(key, val);
+          }
+          return val;
         } catch {
-          // 降级到内存缓存
+          // 仅在底层存储不可用或抛异常时降级到内存缓存
         }
       }
       return memory.has(key) ? memory.get(key) : null;

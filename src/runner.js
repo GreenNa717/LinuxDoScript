@@ -9,7 +9,7 @@ import {
   pickListUrl,
 } from './discourse.js';
 import { createLockManager } from './lock.js';
-import { CONFIG, KEY_LOCK, KEY_STATE, LOCK_RESOURCE_NAME } from './meta.js';
+import { CONFIG, KEY_LOCK, KEY_STATE, KEY_TAB_ACTIVE, LOCK_RESOURCE_NAME } from './meta.js';
 import { createPanelController } from './panel.js';
 import { createSafeStorage, createStore, loadJson } from './storage.js';
 import { createUpdater, getCurrentVersion } from './updater.js';
@@ -39,8 +39,36 @@ export function startLinuxDoRunner(pageWindow) {
   let lastObservedHref = location.href;
   let lastSpaListUrl = '';
   let standbyByLock = false;
+  let pausedByHidden = false;
   let watchersInstalled = false;
+  let tabActiveFallback = false;
   const activeWaitCancels = new Set();
+
+  function isTabActive() {
+    try {
+      if (pageWindow.sessionStorage) {
+        return pageWindow.sessionStorage.getItem(KEY_TAB_ACTIVE) === '1';
+      }
+    } catch {
+      // 忽略 sessionStorage 访问限制
+    }
+    return tabActiveFallback;
+  }
+
+  function setTabActive(active) {
+    tabActiveFallback = Boolean(active);
+    try {
+      if (pageWindow.sessionStorage) {
+        if (active) {
+          pageWindow.sessionStorage.setItem(KEY_TAB_ACTIVE, '1');
+        } else {
+          pageWindow.sessionStorage.removeItem(KEY_TAB_ACTIVE);
+        }
+      }
+    } catch {
+      // 忽略 sessionStorage 访问限制
+    }
+  }
 
   let panelCtrl = null;
   let updater = null;
@@ -75,7 +103,7 @@ export function startLinuxDoRunner(pageWindow) {
   const gateBridge = createTopGateBridge({ pageWindow, state, addLog });
 
   function isRunActive(epoch) {
-    return state.running && epoch === runEpoch;
+    return isTabActive() && state.running && epoch === runEpoch;
   }
 
   function clearRetryTimer() {
@@ -266,6 +294,8 @@ export function startLinuxDoRunner(pageWindow) {
 
   function stop(reason = '') {
     bumpRunEpoch();
+    setTabActive(false);
+    pausedByHidden = false;
     gateBridge.stopAutoClick();
     lockManager.release();
     standbyByLock = false;
@@ -290,6 +320,8 @@ export function startLinuxDoRunner(pageWindow) {
 
   function start() {
     bumpRunEpoch();
+    setTabActive(true);
+    pausedByHidden = false;
     gateBridge.stopAutoClick();
     navigationInFlight = false;
     standbyByLock = false;
@@ -362,7 +394,14 @@ export function startLinuxDoRunner(pageWindow) {
   }
 
   async function run() {
-    if (busy || !state.running) return;
+    if (busy || !state.running || !isTabActive()) return;
+    if (document.visibilityState === 'hidden') {
+      pausedByHidden = true;
+      updateStatus('页面在后台，切回前台后自动继续');
+      syncUi();
+      return;
+    }
+    pausedByHidden = false;
     if (state.cooldownUntil > 0) {
       const remainMs = state.cooldownUntil - Date.now();
       if (remainMs > 0) {
@@ -388,7 +427,7 @@ export function startLinuxDoRunner(pageWindow) {
 
     // 获取主控锁后重载存储，确保接管其他标签页后不会用旧内存覆盖最新进度
     reloadFromStorage();
-    if (!state.running) {
+    if (!state.running || !isTabActive()) {
       lockManager.release();
       return;
     }
@@ -455,7 +494,8 @@ export function startLinuxDoRunner(pageWindow) {
     }
 
     navigationInFlight = false;
-    if (state.running && state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
+    if (!isTabActive() || !state.running) return;
+    if (state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
       state.waitingGateReason = '';
       saveState();
       gateBridge.stopAutoClick();
@@ -463,13 +503,19 @@ export function startLinuxDoRunner(pageWindow) {
       scheduleResume(400);
       return;
     }
-    if (state.running && !busy && retryTimerId === null && !state.waitingGateReason) {
+    if (!busy && retryTimerId === null && !state.waitingGateReason && document.visibilityState !== 'hidden') {
       scheduleResume(350);
     }
   }
 
   function wakeUpIfNeeded(reason) {
-    if (!state.running || busy || navigationInFlight) return;
+    if (!isTabActive() || !state.running || busy || navigationInFlight) return;
+    if (pausedByHidden && document.visibilityState === 'visible') {
+      pausedByHidden = false;
+      addLog('切回前台，恢复自动浏览');
+      scheduleResume(250);
+      return;
+    }
     if (state.waitingGateReason) {
       if (!detectGateState() && hasMainOutletContent()) {
         state.waitingGateReason = '';
@@ -518,8 +564,10 @@ export function startLinuxDoRunner(pageWindow) {
     window.addEventListener('storage', (event) => {
       if (event.key === KEY_STATE) {
         const latest = loadJson(storage, KEY_STATE, null);
-        if (latest && latest.running === false && state.running) {
+        if (latest && latest.running === false && isTabActive()) {
           bumpRunEpoch();
+          setTabActive(false);
+          pausedByHidden = false;
           lockManager.release();
           standbyByLock = false;
           navigationInFlight = false;
@@ -527,15 +575,10 @@ export function startLinuxDoRunner(pageWindow) {
           syncUi();
           return;
         }
-        if (latest && latest.running === true && !state.running) {
-          reloadFromStorage();
-          scheduleResume(500);
-          return;
-        }
       }
-      if (event.key === KEY_LOCK && state.running && standbyByLock && !busy) {
+      if (event.key === KEY_LOCK && isTabActive() && state.running && standbyByLock && !busy) {
         void lockManager.tryAcquire().then((acquired) => {
-          if (acquired && state.running && standbyByLock && !busy) {
+          if (acquired && isTabActive() && state.running && standbyByLock && !busy) {
             reloadFromStorage();
             standbyByLock = false;
             addLog('主控标签页已释放，接管自动浏览');
@@ -561,7 +604,8 @@ export function startLinuxDoRunner(pageWindow) {
     if (watchdogTimerId === null) {
       watchdogTimerId = setInterval(() => {
         handlePossibleRouteChange();
-        if (!state.running) return;
+        if (!isTabActive() || !state.running) return;
+        if (document.visibilityState === 'hidden') return;
 
         if (state.waitingGateReason) {
           const gate = detectGateState();
@@ -621,6 +665,7 @@ export function startLinuxDoRunner(pageWindow) {
         onSetReviewWaitMs: setReviewWaitMs,
         onToggleTheme: toggleTheme,
         getStandbyByLock: () => standbyByLock,
+        getIsTabActive: isTabActive,
       });
       navigatorCtrl = createDiscourseNavigator({
         pageWindow,
@@ -639,12 +684,18 @@ export function startLinuxDoRunner(pageWindow) {
         getLastSpaListUrl: () => lastSpaListUrl,
         setLastSpaListUrl: (url) => { lastSpaListUrl = url; },
         onLockLost: handleLockLost,
+        onHiddenPause: (topicId) => {
+          pausedByHidden = true;
+          updateStatus(`帖子 ${topicId} 在后台，切回前台后继续阅读`);
+          addLog('标签页处于后台，暂停计数等待切回前台');
+          syncUi();
+        },
       });
 
       if (!panelCtrl.mount()) return;
       installRouteAndLifecycleWatchers();
 
-      if (state.running) {
+      if (state.running && isTabActive()) {
         if (state.cooldownUntil > Date.now()) {
           const remainMs = state.cooldownUntil - Date.now();
           const remainSec = Math.max(1, Math.round(remainMs / 1000));

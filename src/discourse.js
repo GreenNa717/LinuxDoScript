@@ -213,6 +213,7 @@ export function createDiscourseNavigator({
   getLastSpaListUrl,
   setLastSpaListUrl,
   onLockLost,
+  onHiddenPause,
 }) {
   const { state, saveState, rememberVisited, rememberSkipped, failedTopicAttempts } = store;
 
@@ -251,16 +252,8 @@ export function createDiscourseNavigator({
     );
     const waitArrival = (ms = timeoutMs) => waitForEpoch(() => isAtTargetList() && hasMainOutletContent(), ms, epoch);
 
-    const navLink = findListNavLink(targetPath);
-    if (navLink) {
-      try {
-        navLink.click();
-        if (await waitArrival()) return true;
-      } catch {
-        // 回退到下一策略
-      }
-    }
-
+    // 选择单条最可靠的 SPA 路由策略触发并等待到达，避免超时后连按多套路由
+    let triggeredSpa = false;
     try {
       const container = pageWindow.Discourse?.__container__;
       const router = container?.lookup?.('service:router');
@@ -272,45 +265,45 @@ export function createDiscourseNavigator({
           '/latest': 'discovery.latest',
         };
         router.transitionTo(routeNameMap[targetPath] || targetPath);
-        if (await waitArrival()) return true;
+        triggeredSpa = true;
       }
     } catch {
-      // 回退到 DiscourseURL
+      triggeredSpa = false;
     }
 
-    try {
-      const discourseUrl = pageWindow.Discourse?.URL || pageWindow.require?.('discourse/lib/url')?.default;
-      if (discourseUrl && typeof discourseUrl.routeTo === 'function') {
-        discourseUrl.routeTo(targetPath);
-        if (await waitArrival()) return true;
-      }
-    } catch {
-      // 回退到原生链接委托
-    }
-
-    try {
-      const outlet = document.querySelector('#main-outlet, .ember-application, body');
-      if (outlet) {
-        const tempLink = document.createElement('a');
-        tempLink.href = targetPath;
-        tempLink.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;pointer-events:none;';
-        outlet.appendChild(tempLink);
-        try {
-          tempLink.click();
-        } finally {
-          tempLink.remove();
+    if (!triggeredSpa) {
+      try {
+        const discourseUrl = pageWindow.Discourse?.URL || pageWindow.require?.('discourse/lib/url')?.default;
+        if (discourseUrl && typeof discourseUrl.routeTo === 'function') {
+          discourseUrl.routeTo(targetPath);
+          triggeredSpa = true;
         }
-        if (await waitArrival()) return true;
+      } catch {
+        triggeredSpa = false;
       }
-    } catch {
-      // 回退到 history.back
+    }
+
+    if (!triggeredSpa) {
+      const navLink = findListNavLink(targetPath);
+      if (navLink) {
+        try {
+          navLink.click();
+          triggeredSpa = true;
+        } catch {
+          triggeredSpa = false;
+        }
+      }
+    }
+
+    if (triggeredSpa) {
+      return waitArrival();
     }
 
     const lastSpaListUrl = getLastSpaListUrl();
     if (lastSpaListUrl && isValidListUrl(lastSpaListUrl) && isTopicPage() && window.history.length > 1) {
       try {
         window.history.back();
-        if (await waitArrival(1500)) return true;
+        return waitArrival(1800);
       } catch {
         // 回退到整页跳转
       }
@@ -472,7 +465,7 @@ export function createDiscourseNavigator({
     }
 
     state.listSweepTriedCount = 0;
-    const nextLink = links[0];
+    const nextLink = links[randomInt(0, Math.min(2, links.length - 1))];
     const topicId = getTopicId(nextLink.href);
     if (!topicId) {
       handleRecoverableFailure('帖子链接无效', epoch, false);
@@ -627,16 +620,15 @@ export function createDiscourseNavigator({
       return false;
     }
 
-    const isHidden = document.visibilityState === 'hidden';
-    const scrollableHeight = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-    if (isHidden) {
-      // 后台标签页受浏览器定时器节流限制，简化等待避免卡死单篇
-      window.scrollTo({ top: Math.round(scrollableHeight * 0.55), behavior: 'auto' });
-      const actualWaitMs = computeJitteredWaitMs(state.reviewWaitMs);
-      updateStatus(`后台浏览帖子 ${topicId}，停留 ${formatWaitMs(actualWaitMs)}`);
-      if (!(await waitEpoch(actualWaitMs, epoch))) return false;
-      window.scrollTo({ top: scrollableHeight, behavior: 'auto' });
-    } else if (state.deepRead) {
+    if (document.visibilityState === 'hidden') {
+      // 后台标签页无法触发 Discourse ScreenTrack 真实阅读心跳，暂停等待切回前台再继续计数
+      if (typeof onHiddenPause === 'function') {
+        onHiddenPause(topicId);
+      }
+      return false;
+    }
+
+    if (state.deepRead) {
       const deepReadOk = await deepReadTopic(topicId, epoch);
       if (!deepReadOk || !isRunActive(epoch)) return false;
       const settleMs = Math.min(computeJitteredWaitMs(state.reviewWaitMs), 2500);

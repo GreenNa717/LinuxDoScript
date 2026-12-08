@@ -1,23 +1,4 @@
-export const VERSION = '2.0.0';
-
-export const USERSCRIPT_HEADER = `// ==UserScript==
-// @name         Linux.do Auto Reader
-// @namespace    https://linux.do/
-// @version      ${VERSION}
-// @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页原子互斥、Cloudflare 人机验证跨站隔离与框架内辅助点击、可恢复风控/限流自动冷却续跑、自适应阅读滚动、Shadow DOM 数据看板与增量更新检测。
-// @match        https://linux.do/*
-// @match        https://challenges.cloudflare.com/*
-// @run-at       document-start
-// @sandbox      raw
-// @updateURL    https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
-// @downloadURL  https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
-// @connect      raw.githubusercontent.com
-// @connect      github.com
-// @grant        GM_xmlhttpRequest
-// @grant        GM_openInTab
-// @grant        GM_info
-// @grant        unsafeWindow
-// ==/UserScript==`;
+export const VERSION = '2.0.1';
 
 export const CONFIG = {
   autoListPaths: ['/unseen', '/new', '/unread'],
@@ -44,8 +25,8 @@ export const CONFIG = {
   restMaxMs: 20000,
   pageReadyTimeoutMs: 45000,
   topicReadyTimeoutMs: 25000,
-  spaNavigateTimeoutMs: 2500,
-  hiddenSpaNavigateTimeoutMs: 6000,
+  spaNavigateTimeoutMs: 4000,
+  hiddenSpaNavigateTimeoutMs: 7000,
   emptyListRetryMinMs: 45000,
   emptyListRetryMaxMs: 75000,
   retryBaseDelayMs: 5000,
@@ -87,6 +68,7 @@ export const KEY_STATE = 'ld-auto-reader-state';
 export const KEY_VISITED = 'ld-auto-reader-visited';
 export const KEY_SKIPPED = 'ld-auto-reader-skipped';
 export const KEY_LOCK = 'ld-auto-reader-lock';
+export const KEY_TAB_ACTIVE = 'ld-auto-reader-tab-active';
 export const LOCK_RESOURCE_NAME = 'ld-auto-reader-controller-lock';
 
 export const TOPIC_LINK_SELECTORS = [

@@ -28,21 +28,51 @@ export function parseUserscriptMeta(sourceText) {
 }
 
 export function compareVersions(a, b) {
-  const normalize = (v) => String(v || '')
-    .replace(/^v/i, '')
-    .split('.')
-    .map((part) => {
+  const splitVer = (raw) => {
+    const cleaned = String(raw || '').trim().replace(/^v/i, '').split('+')[0];
+    const dashIdx = cleaned.indexOf('-');
+    const coreStr = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+    const preStr = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : '';
+    const core = coreStr.split('.').map((part) => {
       const num = Number.parseInt(part, 10);
       return Number.isFinite(num) ? num : 0;
     });
-  const partsA = normalize(a);
-  const partsB = normalize(b);
-  const len = Math.max(partsA.length, partsB.length);
-  for (let i = 0; i < len; i += 1) {
-    const numA = partsA[i] || 0;
-    const numB = partsB[i] || 0;
+    const pre = preStr ? preStr.split('.') : [];
+    return { core, pre };
+  };
+
+  const verA = splitVer(a);
+  const verB = splitVer(b);
+  const coreLen = Math.max(verA.core.length, verB.core.length);
+  for (let i = 0; i < coreLen; i += 1) {
+    const numA = verA.core[i] || 0;
+    const numB = verB.core[i] || 0;
     if (numA > numB) return 1;
     if (numA < numB) return -1;
+  }
+
+  if (verA.pre.length === 0 && verB.pre.length === 0) return 0;
+  if (verA.pre.length === 0) return 1;
+  if (verB.pre.length === 0) return -1;
+
+  const preLen = Math.max(verA.pre.length, verB.pre.length);
+  for (let i = 0; i < preLen; i += 1) {
+    const partA = verA.pre[i];
+    const partB = verB.pre[i];
+    if (partA === undefined) return -1;
+    if (partB === undefined) return 1;
+    const isNumA = /^\d+$/.test(partA);
+    const isNumB = /^\d+$/.test(partB);
+    if (isNumA && isNumB) {
+      const nA = Number.parseInt(partA, 10);
+      const nB = Number.parseInt(partB, 10);
+      if (nA > nB) return 1;
+      if (nA < nB) return -1;
+    } else if (isNumA !== isNumB) {
+      return isNumA ? -1 : 1;
+    } else if (partA !== partB) {
+      return partA > partB ? 1 : -1;
+    }
   }
   return 0;
 }

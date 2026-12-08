@@ -223,6 +223,7 @@ function discourseSpaHtml() {
 window.__spaClicks = [];
 if (!sessionStorage.getItem('__init_done')) {
   sessionStorage.setItem('__init_done', '1');
+  sessionStorage.setItem('ld-auto-reader-tab-active', '1');
   localStorage.setItem('ld-auto-reader-visited', JSON.stringify(['100']));
   localStorage.setItem('ld-auto-reader-state', JSON.stringify({
     running: true,
@@ -507,7 +508,7 @@ async function runMultiTabLockScenario({ chromeBin, httpsPort }) {
       'Tab A 持锁并完成首篇阅读',
     );
 
-    // Open Tab B in same browser context while Tab A holds lock
+    // Open Tab B in same browser context WITHOUT clicking Start: Tab B must remain passive (not hijacked)
     const created = await cdpA.send('Target.createTarget', { url: `https://linux.do:${httpsPort}/lock-tab` });
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const targetB = targets.find((t) => t.id === created.targetId);
@@ -517,9 +518,19 @@ async function runMultiTabLockScenario({ chromeBin, httpsPort }) {
     await waitForExpr(
       cdpB.evaluate,
       'document.getElementById("ld-auto-reader-panel")?.shadowRoot?.querySelector("[data-role=status]")?.textContent || ""',
+      (txt) => txt.includes('已暂停'),
+      15000,
+      '未点击开始的 Tab B 保持暂停不被劫持',
+    );
+
+    // Explicitly click Start in Tab B -> Tab B enters standby while Tab A owns the Web Lock
+    await cdpB.evaluate('document.getElementById("ld-auto-reader-panel").shadowRoot.querySelector("[data-role=toggle]").click()');
+    await waitForExpr(
+      cdpB.evaluate,
+      'document.getElementById("ld-auto-reader-panel")?.shadowRoot?.querySelector("[data-role=status]")?.textContent || ""',
       (txt) => txt.includes('待命中'),
       15000,
-      'Tab B 进入待命状态',
+      '主动启动的 Tab B 进入待命状态',
     );
 
     // Close Tab A cleanly so Web Lock is released

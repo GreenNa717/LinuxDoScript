@@ -108,9 +108,8 @@ export function createLockManager({
 
   function renewIfOwned() {
     if (nav && nav.locks && typeof nav.locks.request === 'function') {
-      if (!webLockOwned) return false;
-      writeStorageLock();
-      return true;
+      // Web Locks 由浏览器底层维持活跃态，无需每 15 秒重写 localStorage 制造无谓的 storage 事件噪音
+      return webLockOwned;
     }
 
     const now = Date.now();

@@ -16,11 +16,16 @@ console.log('rest');
   assert.equal(parseUserscriptMeta('no header here'), null);
 });
 
-test('compareVersions handles semver comparisons properly', () => {
+test('compareVersions handles semver and pre-release comparisons properly', () => {
   assert.equal(compareVersions('2.0.0', '1.9.2'), 1);
   assert.equal(compareVersions('v2.0.1', '2.0.1'), 0);
   assert.equal(compareVersions('1.9.2', '2.0.0'), -1);
   assert.equal(compareVersions('2.0.10', '2.0.2'), 1);
+  assert.equal(compareVersions('2.0.0-rc.1', '2.0.0'), -1);
+  assert.equal(compareVersions('2.0.0', '2.0.0-rc.1'), 1);
+  assert.equal(compareVersions('2.0.0-alpha.2', '2.0.0-beta.1'), -1);
+  assert.equal(compareVersions('2.0.0-rc.2', '2.0.0-rc.10'), -1);
+  assert.equal(compareVersions('2.0.0-rc.1', '2.0.0-rc.1'), 0);
 });
 
 test('fetchLatestRemoteMeta uses Range header first and skips full download when header suffices', async () => {

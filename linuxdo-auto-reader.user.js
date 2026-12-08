@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      2.0.0
+// @version      2.0.1
 // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页原子互斥、Cloudflare 人机验证跨站隔离与框架内辅助点击、可恢复风控/限流自动冷却续跑、自适应阅读滚动、Shadow DOM 数据看板与增量更新检测。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
@@ -32,26 +32,7 @@
 
   // === module: ./meta.js ===
   __factories['./meta.js'] = function () {
-    const VERSION = '2.0.0';
-
-    const USERSCRIPT_HEADER = `// ==UserScript==
-    // @name         Linux.do Auto Reader
-    // @namespace    https://linux.do/
-    // @version      ${VERSION}
-    // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页原子互斥、Cloudflare 人机验证跨站隔离与框架内辅助点击、可恢复风控/限流自动冷却续跑、自适应阅读滚动、Shadow DOM 数据看板与增量更新检测。
-    // @match        https://linux.do/*
-    // @match        https://challenges.cloudflare.com/*
-    // @run-at       document-start
-    // @sandbox      raw
-    // @updateURL    https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
-    // @downloadURL  https://raw.githubusercontent.com/GreenNa717/LinuxDoScript/main/linuxdo-auto-reader.user.js
-    // @connect      raw.githubusercontent.com
-    // @connect      github.com
-    // @grant        GM_xmlhttpRequest
-    // @grant        GM_openInTab
-    // @grant        GM_info
-    // @grant        unsafeWindow
-    // ==/UserScript==`;
+    const VERSION = '2.0.1';
 
     const CONFIG = {
       autoListPaths: ['/unseen', '/new', '/unread'],
@@ -78,8 +59,8 @@
       restMaxMs: 20000,
       pageReadyTimeoutMs: 45000,
       topicReadyTimeoutMs: 25000,
-      spaNavigateTimeoutMs: 2500,
-      hiddenSpaNavigateTimeoutMs: 6000,
+      spaNavigateTimeoutMs: 4000,
+      hiddenSpaNavigateTimeoutMs: 7000,
       emptyListRetryMinMs: 45000,
       emptyListRetryMaxMs: 75000,
       retryBaseDelayMs: 5000,
@@ -121,6 +102,7 @@
     const KEY_VISITED = 'ld-auto-reader-visited';
     const KEY_SKIPPED = 'ld-auto-reader-skipped';
     const KEY_LOCK = 'ld-auto-reader-lock';
+    const KEY_TAB_ACTIVE = 'ld-auto-reader-tab-active';
     const LOCK_RESOURCE_NAME = 'ld-auto-reader-controller-lock';
 
     const TOPIC_LINK_SELECTORS = [
@@ -157,7 +139,7 @@
     ];
 
     const CHALLENGE_TITLE_RE = /just a moment|attention required|checking your browser|请稍候|安全检查/i;
-    return { VERSION, USERSCRIPT_HEADER, CONFIG, KEY_STATE, KEY_VISITED, KEY_SKIPPED, KEY_LOCK, LOCK_RESOURCE_NAME, TOPIC_LINK_SELECTORS, TOPIC_POST_SELECTOR, TOPIC_ERROR_SELECTOR, TOPIC_ERROR_TEXT_RE, SHOW_MORE_SELECTORS, NON_LIST_CONTAINER_SELECTOR, CHALLENGE_SELECTORS, CHALLENGE_TITLE_RE };
+    return { VERSION, CONFIG, KEY_STATE, KEY_VISITED, KEY_SKIPPED, KEY_LOCK, KEY_TAB_ACTIVE, LOCK_RESOURCE_NAME, TOPIC_LINK_SELECTORS, TOPIC_POST_SELECTOR, TOPIC_ERROR_SELECTOR, TOPIC_ERROR_TEXT_RE, SHOW_MORE_SELECTORS, NON_LIST_CONTAINER_SELECTOR, CHALLENGE_SELECTORS, CHALLENGE_TITLE_RE };
   };
 
   // === module: ./utils.js ===
@@ -378,6 +360,8 @@
       let frameNoWidgetLogged = false;
       let helloTimerId = null;
       let docObserver = null;
+      let clickInFlight = false;
+      const shadowObservers = [];
       const frameShadowRoots = [];
       const frameClickRecords = new WeakMap();
       const maskedNativeStrings = new WeakMap();
@@ -506,12 +490,13 @@
       function watchFrameShadowRoot(shadow) {
         if (!shadow || frameShadowRoots.includes(shadow)) return;
         frameShadowRoots.push(shadow);
-        tryClickChallengeCheckbox();
+        void tryClickChallengeCheckbox();
         try {
           const observer = new pageWindow.MutationObserver(() => {
-            tryClickChallengeCheckbox();
+            void tryClickChallengeCheckbox();
           });
           observer.observe(shadow, { childList: true, subtree: true });
+          shadowObservers.push(observer);
         } catch {
           // 忽略不可观察的阴影根
         }
@@ -593,8 +578,16 @@
         return null;
       }
 
-      function dispatchTrustedClick(element) {
-        frameSpoofTrusted = true;
+      function pauseFrameStep(ms) {
+        const timerFn = pageWindow.setTimeout || setTimeout;
+        return new Promise((resolve) => timerFn(resolve, ms));
+      }
+
+      function jitterDelay(minMs, maxMs) {
+        return Math.floor(minMs + Math.random() * (maxMs - minMs + 1));
+      }
+
+      async function dispatchTrustedClick(element) {
         try {
           const rect = element.getBoundingClientRect();
           const targetWidth = Math.min(rect.width || 0, 300);
@@ -627,11 +620,15 @@
           const MouseCtor = pageWindow.MouseEvent;
           const fire = (type, Ctor, cx, cy, overrides = {}) => {
             if (typeof Ctor !== 'function') return false;
+            // 仅在同步派发单个合成事件期间开启标志，绝不跨越异步等待
+            frameSpoofTrusted = true;
             try {
               element.dispatchEvent(new Ctor(type, buildEventInit(cx, cy, overrides)));
               return true;
             } catch {
               return false;
+            } finally {
+              frameSpoofTrusted = false;
             }
           };
 
@@ -640,31 +637,34 @@
             const approachY = Math.max(0, clientY - Math.round(4 + Math.random() * 8));
             fire('pointerover', PointerCtor, approachX, approachY);
             fire('pointerenter', PointerCtor, approachX, approachY, { bubbles: false });
+            await pauseFrameStep(jitterDelay(15, 35));
             fire('pointermove', PointerCtor, Math.round((approachX + clientX) / 2), Math.round((approachY + clientY) / 2));
+            await pauseFrameStep(jitterDelay(15, 30));
             fire('pointermove', PointerCtor, clientX, clientY);
+            await pauseFrameStep(jitterDelay(12, 25));
             fire('pointerdown', PointerCtor, clientX, clientY, { buttons: 1 });
           }
           fire('mousedown', MouseCtor || PointerCtor, clientX, clientY, { buttons: 1 });
+          await pauseFrameStep(jitterDelay(35, 75));
           if (PointerCtor) {
             fire('pointerup', PointerCtor, clientX, clientY);
           }
           fire('mouseup', MouseCtor || PointerCtor, clientX, clientY);
           return fire('click', PointerCtor || MouseCtor, clientX, clientY);
         } catch {
-          return false;
-        } finally {
           frameSpoofTrusted = false;
+          return false;
         }
       }
 
-      function clickChallengeControl(input) {
+      async function clickChallengeControl(input) {
         let target = 'input';
-        dispatchTrustedClick(input);
+        await dispatchTrustedClick(input);
         if (!input.checked) {
           const label = findChallengeLabel(input);
           if (label) {
             target = 'label';
-            dispatchTrustedClick(label);
+            await dispatchTrustedClick(label);
           }
         }
         return { target, checked: Boolean(input.checked) };
@@ -704,8 +704,8 @@
         }
       }
 
-      function tryClickChallengeCheckbox() {
-        if (!frameAuthorizedUntil || Date.now() > frameAuthorizedUntil) return;
+      async function tryClickChallengeCheckbox() {
+        if (clickInFlight || !frameAuthorizedUntil || Date.now() > frameAuthorizedUntil) return;
 
         const inputs = collectFrameCheckboxInputs();
         if (inputs.length === 0) {
@@ -735,15 +735,20 @@
           }
         }
 
-        const result = clickChallengeControl(input);
-        postChallengeFrameStatus('clicked', {
-          target: result.target,
-          checked: Boolean(input.checked),
-          aria: input.getAttribute ? String(input.getAttribute('aria-label') || '') : '',
-          inputVisible: isVisible(input, pageWindow),
-          attempt: record.count,
-        });
-        scheduleFrameClickStateReport(input);
+        clickInFlight = true;
+        try {
+          const result = await clickChallengeControl(input);
+          postChallengeFrameStatus('clicked', {
+            target: result.target,
+            checked: Boolean(input.checked),
+            aria: input.getAttribute ? String(input.getAttribute('aria-label') || '') : '',
+            inputVisible: isVisible(input, pageWindow),
+            attempt: record.count,
+          });
+          scheduleFrameClickStateReport(input);
+        } finally {
+          clickInFlight = false;
+        }
       }
 
       function sendChallengeFrameHello() {
@@ -770,7 +775,7 @@
         frameParentOrigin = event.origin;
         frameAuthorizedUntil = Date.now() + CONFIG.frameAuthTtlMs;
         frameAuthorizedAt = Date.now();
-        tryClickChallengeCheckbox();
+        return tryClickChallengeCheckbox();
       }
 
       function start() {
@@ -792,7 +797,7 @@
         helloTimerId = intervalFn(sendChallengeFrameHello, CONFIG.frameHelloIntervalMs);
         try {
           docObserver = new pageWindow.MutationObserver(() => {
-            tryClickChallengeCheckbox();
+            void tryClickChallengeCheckbox();
           });
           docObserver.observe(pageWindow.document, { childList: true, subtree: true });
         } catch {
@@ -810,6 +815,15 @@
           docObserver.disconnect();
           docObserver = null;
         }
+        while (shadowObservers.length > 0) {
+          const obs = shadowObservers.pop();
+          try {
+            obs.disconnect();
+          } catch {
+            // 忽略
+          }
+        }
+        frameHelperStarted = false;
       }
 
       return {
@@ -1209,6 +1223,7 @@
       getLastSpaListUrl,
       setLastSpaListUrl,
       onLockLost,
+      onHiddenPause,
     }) {
       const { state, saveState, rememberVisited, rememberSkipped, failedTopicAttempts } = store;
 
@@ -1247,16 +1262,8 @@
         );
         const waitArrival = (ms = timeoutMs) => waitForEpoch(() => isAtTargetList() && hasMainOutletContent(), ms, epoch);
 
-        const navLink = findListNavLink(targetPath);
-        if (navLink) {
-          try {
-            navLink.click();
-            if (await waitArrival()) return true;
-          } catch {
-            // 回退到下一策略
-          }
-        }
-
+        // 选择单条最可靠的 SPA 路由策略触发并等待到达，避免超时后连按多套路由
+        let triggeredSpa = false;
         try {
           const container = pageWindow.Discourse?.__container__;
           const router = container?.lookup?.('service:router');
@@ -1268,45 +1275,45 @@
               '/latest': 'discovery.latest',
             };
             router.transitionTo(routeNameMap[targetPath] || targetPath);
-            if (await waitArrival()) return true;
+            triggeredSpa = true;
           }
         } catch {
-          // 回退到 DiscourseURL
+          triggeredSpa = false;
         }
 
-        try {
-          const discourseUrl = pageWindow.Discourse?.URL || pageWindow.require?.('discourse/lib/url')?.default;
-          if (discourseUrl && typeof discourseUrl.routeTo === 'function') {
-            discourseUrl.routeTo(targetPath);
-            if (await waitArrival()) return true;
-          }
-        } catch {
-          // 回退到原生链接委托
-        }
-
-        try {
-          const outlet = document.querySelector('#main-outlet, .ember-application, body');
-          if (outlet) {
-            const tempLink = document.createElement('a');
-            tempLink.href = targetPath;
-            tempLink.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;pointer-events:none;';
-            outlet.appendChild(tempLink);
-            try {
-              tempLink.click();
-            } finally {
-              tempLink.remove();
+        if (!triggeredSpa) {
+          try {
+            const discourseUrl = pageWindow.Discourse?.URL || pageWindow.require?.('discourse/lib/url')?.default;
+            if (discourseUrl && typeof discourseUrl.routeTo === 'function') {
+              discourseUrl.routeTo(targetPath);
+              triggeredSpa = true;
             }
-            if (await waitArrival()) return true;
+          } catch {
+            triggeredSpa = false;
           }
-        } catch {
-          // 回退到 history.back
+        }
+
+        if (!triggeredSpa) {
+          const navLink = findListNavLink(targetPath);
+          if (navLink) {
+            try {
+              navLink.click();
+              triggeredSpa = true;
+            } catch {
+              triggeredSpa = false;
+            }
+          }
+        }
+
+        if (triggeredSpa) {
+          return waitArrival();
         }
 
         const lastSpaListUrl = getLastSpaListUrl();
         if (lastSpaListUrl && isValidListUrl(lastSpaListUrl) && isTopicPage() && window.history.length > 1) {
           try {
             window.history.back();
-            if (await waitArrival(1500)) return true;
+            return waitArrival(1800);
           } catch {
             // 回退到整页跳转
           }
@@ -1468,7 +1475,7 @@
         }
 
         state.listSweepTriedCount = 0;
-        const nextLink = links[0];
+        const nextLink = links[randomInt(0, Math.min(2, links.length - 1))];
         const topicId = getTopicId(nextLink.href);
         if (!topicId) {
           handleRecoverableFailure('帖子链接无效', epoch, false);
@@ -1623,16 +1630,15 @@
           return false;
         }
 
-        const isHidden = document.visibilityState === 'hidden';
-        const scrollableHeight = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-        if (isHidden) {
-          // 后台标签页受浏览器定时器节流限制，简化等待避免卡死单篇
-          window.scrollTo({ top: Math.round(scrollableHeight * 0.55), behavior: 'auto' });
-          const actualWaitMs = computeJitteredWaitMs(state.reviewWaitMs);
-          updateStatus(`后台浏览帖子 ${topicId}，停留 ${formatWaitMs(actualWaitMs)}`);
-          if (!(await waitEpoch(actualWaitMs, epoch))) return false;
-          window.scrollTo({ top: scrollableHeight, behavior: 'auto' });
-        } else if (state.deepRead) {
+        if (document.visibilityState === 'hidden') {
+          // 后台标签页无法触发 Discourse ScreenTrack 真实阅读心跳，暂停等待切回前台再继续计数
+          if (typeof onHiddenPause === 'function') {
+            onHiddenPause(topicId);
+          }
+          return false;
+        }
+
+        if (state.deepRead) {
           const deepReadOk = await deepReadTopic(topicId, epoch);
           if (!deepReadOk || !isRunActive(epoch)) return false;
           const settleMs = Math.min(computeJitteredWaitMs(state.reviewWaitMs), 2500);
@@ -1720,9 +1726,14 @@
           if (backing) {
             try {
               const val = backing.getItem(key);
-              return val !== null ? val : (memory.has(key) ? memory.get(key) : null);
+              if (val === null) {
+                memory.delete(key);
+              } else {
+                memory.set(key, val);
+              }
+              return val;
             } catch {
-              // 降级到内存缓存
+              // 仅在底层存储不可用或抛异常时降级到内存缓存
             }
           }
           return memory.has(key) ? memory.get(key) : null;
@@ -2127,9 +2138,8 @@
 
       function renewIfOwned() {
         if (nav && nav.locks && typeof nav.locks.request === 'function') {
-          if (!webLockOwned) return false;
-          writeStorageLock();
-          return true;
+          // Web Locks 由浏览器底层维持活跃态，无需每 15 秒重写 localStorage 制造无谓的 storage 事件噪音
+          return webLockOwned;
         }
 
         const now = Date.now();
@@ -2182,6 +2192,7 @@
       onSetReviewWaitMs,
       onToggleTheme,
       getStandbyByLock,
+      getIsTabActive,
     }) {
       const { state, visited, saveState } = store;
 
@@ -2205,6 +2216,7 @@
       let updateApplyBtnEl = null;
       let updateDismissBtnEl = null;
       let panelBodyEl = null;
+      let dragCleanup = null;
 
       function buildStyles() {
         return `
@@ -2298,6 +2310,7 @@
           }
           .theme-btn,
           .collapse-btn {
+            font: inherit;
             border: 1px solid var(--panel-border);
             background: var(--panel-bg-soft);
             color: var(--panel-text);
@@ -2306,7 +2319,6 @@
             cursor: pointer;
             white-space: nowrap;
             line-height: 1.2;
-            font: inherit;
           }
           :host([data-collapsed="true"]) .header {
             padding: 10px 12px;
@@ -2473,6 +2485,7 @@
             color: var(--panel-muted);
           }
           .link-btn {
+            font-family: inherit;
             border: 1px solid var(--panel-border);
             background: var(--panel-bg-soft);
             color: var(--panel-text);
@@ -2487,12 +2500,12 @@
             cursor: wait;
           }
           .action-btn {
+            font: inherit;
             border: 0;
             border-radius: 6px;
             padding: 10px 12px;
             cursor: pointer;
             font-weight: 700;
-            font: inherit;
           }
           .action-btn.primary {
             background: linear-gradient(135deg, var(--panel-accent), var(--panel-accent-strong));
@@ -2700,6 +2713,11 @@
         window.addEventListener('pointermove', movePanel);
         window.addEventListener('pointerup', finishDrag);
         window.addEventListener('pointercancel', finishDrag);
+        dragCleanup = () => {
+          window.removeEventListener('pointermove', movePanel);
+          window.removeEventListener('pointerup', finishDrag);
+          window.removeEventListener('pointercancel', finishDrag);
+        };
       }
 
       function applyTheme() {
@@ -2723,7 +2741,7 @@
 
       function bindUiEvents() {
         toggleBtnEl.addEventListener('click', () => {
-          if (state.running) {
+          if (getIsTabActive()) {
             onStop();
           } else {
             onStart();
@@ -2800,7 +2818,8 @@
       function syncUi() {
         if (!host) return;
 
-        if (toggleBtnEl) toggleBtnEl.textContent = state.running ? '停止' : '开始';
+        const tabActive = getIsTabActive();
+        if (toggleBtnEl) toggleBtnEl.textContent = tabActive ? '停止' : '开始';
         if (totalEl) totalEl.textContent = String(state.totalViewed);
         if (visitedEl) visitedEl.textContent = String(visited.size);
         if (waitInputEl) waitInputEl.value = String(Math.round(state.reviewWaitMs / 1000));
@@ -2837,7 +2856,7 @@
           }
         }
 
-        const fallbackStatus = state.running
+        const fallbackStatus = tabActive
           ? getStandbyByLock()
             ? '待命中：其他标签页正在执行自动浏览'
             : state.waitingGateReason
@@ -2849,7 +2868,7 @@
             ? `已停止：${state.lastStopReason}`
             : `已暂停，随时可继续 | 已浏览 ${state.totalViewed} 篇`;
         if (statusEl) {
-          statusEl.textContent = state.statusText || fallbackStatus;
+          statusEl.textContent = (tabActive ? state.statusText : '') || fallbackStatus;
         }
         renderLogs();
       }
@@ -2874,8 +2893,40 @@
         return true;
       }
 
+      function unmount() {
+        window.removeEventListener('resize', keepPanelInViewport);
+        if (dragCleanup) {
+          dragCleanup();
+          dragCleanup = null;
+        }
+        if (host && host.parentNode) {
+          host.parentNode.removeChild(host);
+        }
+        host = null;
+        root = null;
+        toggleBtnEl = null;
+        statusEl = null;
+        logsEl = null;
+        totalEl = null;
+        visitedEl = null;
+        waitInputEl = null;
+        waitHintEl = null;
+        listModeEl = null;
+        deepReadToggleEl = null;
+        themeToggleEl = null;
+        collapseToggleEl = null;
+        checkUpdateBtnEl = null;
+        versionLabelEl = null;
+        updateBannerEl = null;
+        updateTextEl = null;
+        updateApplyBtnEl = null;
+        updateDismissBtnEl = null;
+        panelBodyEl = null;
+      }
+
       return {
         mount,
+        unmount,
         syncUi,
         updateStatus,
         renderLogs,
@@ -2918,21 +2969,51 @@
     }
 
     function compareVersions(a, b) {
-      const normalize = (v) => String(v || '')
-        .replace(/^v/i, '')
-        .split('.')
-        .map((part) => {
+      const splitVer = (raw) => {
+        const cleaned = String(raw || '').trim().replace(/^v/i, '').split('+')[0];
+        const dashIdx = cleaned.indexOf('-');
+        const coreStr = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+        const preStr = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : '';
+        const core = coreStr.split('.').map((part) => {
           const num = Number.parseInt(part, 10);
           return Number.isFinite(num) ? num : 0;
         });
-      const partsA = normalize(a);
-      const partsB = normalize(b);
-      const len = Math.max(partsA.length, partsB.length);
-      for (let i = 0; i < len; i += 1) {
-        const numA = partsA[i] || 0;
-        const numB = partsB[i] || 0;
+        const pre = preStr ? preStr.split('.') : [];
+        return { core, pre };
+      };
+
+      const verA = splitVer(a);
+      const verB = splitVer(b);
+      const coreLen = Math.max(verA.core.length, verB.core.length);
+      for (let i = 0; i < coreLen; i += 1) {
+        const numA = verA.core[i] || 0;
+        const numB = verB.core[i] || 0;
         if (numA > numB) return 1;
         if (numA < numB) return -1;
+      }
+
+      if (verA.pre.length === 0 && verB.pre.length === 0) return 0;
+      if (verA.pre.length === 0) return 1;
+      if (verB.pre.length === 0) return -1;
+
+      const preLen = Math.max(verA.pre.length, verB.pre.length);
+      for (let i = 0; i < preLen; i += 1) {
+        const partA = verA.pre[i];
+        const partB = verB.pre[i];
+        if (partA === undefined) return -1;
+        if (partB === undefined) return 1;
+        const isNumA = /^\d+$/.test(partA);
+        const isNumB = /^\d+$/.test(partB);
+        if (isNumA && isNumB) {
+          const nA = Number.parseInt(partA, 10);
+          const nB = Number.parseInt(partB, 10);
+          if (nA > nB) return 1;
+          if (nA < nB) return -1;
+        } else if (isNumA !== isNumB) {
+          return isNumA ? -1 : 1;
+        } else if (partA !== partB) {
+          return partA > partB ? 1 : -1;
+        }
       }
       return 0;
     }
@@ -3134,7 +3215,7 @@
     const { createTopGateBridge } = __require('./cf-helper.js');
     const { createDiscourseNavigator, detectGateState, hasMainOutletContent, isListPage, isTopicPage, isValidListUrl, pickListUrl } = __require('./discourse.js');
     const { createLockManager } = __require('./lock.js');
-    const { CONFIG, KEY_LOCK, KEY_STATE, LOCK_RESOURCE_NAME } = __require('./meta.js');
+    const { CONFIG, KEY_LOCK, KEY_STATE, KEY_TAB_ACTIVE, LOCK_RESOURCE_NAME } = __require('./meta.js');
     const { createPanelController } = __require('./panel.js');
     const { createSafeStorage, createStore, loadJson } = __require('./storage.js');
     const { createUpdater, getCurrentVersion } = __require('./updater.js');
@@ -3163,8 +3244,36 @@
       let lastObservedHref = location.href;
       let lastSpaListUrl = '';
       let standbyByLock = false;
+      let pausedByHidden = false;
       let watchersInstalled = false;
+      let tabActiveFallback = false;
       const activeWaitCancels = new Set();
+
+      function isTabActive() {
+        try {
+          if (pageWindow.sessionStorage) {
+            return pageWindow.sessionStorage.getItem(KEY_TAB_ACTIVE) === '1';
+          }
+        } catch {
+          // 忽略 sessionStorage 访问限制
+        }
+        return tabActiveFallback;
+      }
+
+      function setTabActive(active) {
+        tabActiveFallback = Boolean(active);
+        try {
+          if (pageWindow.sessionStorage) {
+            if (active) {
+              pageWindow.sessionStorage.setItem(KEY_TAB_ACTIVE, '1');
+            } else {
+              pageWindow.sessionStorage.removeItem(KEY_TAB_ACTIVE);
+            }
+          }
+        } catch {
+          // 忽略 sessionStorage 访问限制
+        }
+      }
 
       let panelCtrl = null;
       let updater = null;
@@ -3199,7 +3308,7 @@
       const gateBridge = createTopGateBridge({ pageWindow, state, addLog });
 
       function isRunActive(epoch) {
-        return state.running && epoch === runEpoch;
+        return isTabActive() && state.running && epoch === runEpoch;
       }
 
       function clearRetryTimer() {
@@ -3390,6 +3499,8 @@
 
       function stop(reason = '') {
         bumpRunEpoch();
+        setTabActive(false);
+        pausedByHidden = false;
         gateBridge.stopAutoClick();
         lockManager.release();
         standbyByLock = false;
@@ -3414,6 +3525,8 @@
 
       function start() {
         bumpRunEpoch();
+        setTabActive(true);
+        pausedByHidden = false;
         gateBridge.stopAutoClick();
         navigationInFlight = false;
         standbyByLock = false;
@@ -3486,7 +3599,14 @@
       }
 
       async function run() {
-        if (busy || !state.running) return;
+        if (busy || !state.running || !isTabActive()) return;
+        if (document.visibilityState === 'hidden') {
+          pausedByHidden = true;
+          updateStatus('页面在后台，切回前台后自动继续');
+          syncUi();
+          return;
+        }
+        pausedByHidden = false;
         if (state.cooldownUntil > 0) {
           const remainMs = state.cooldownUntil - Date.now();
           if (remainMs > 0) {
@@ -3512,7 +3632,7 @@
 
         // 获取主控锁后重载存储，确保接管其他标签页后不会用旧内存覆盖最新进度
         reloadFromStorage();
-        if (!state.running) {
+        if (!state.running || !isTabActive()) {
           lockManager.release();
           return;
         }
@@ -3579,7 +3699,8 @@
         }
 
         navigationInFlight = false;
-        if (state.running && state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
+        if (!isTabActive() || !state.running) return;
+        if (state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
           state.waitingGateReason = '';
           saveState();
           gateBridge.stopAutoClick();
@@ -3587,13 +3708,19 @@
           scheduleResume(400);
           return;
         }
-        if (state.running && !busy && retryTimerId === null && !state.waitingGateReason) {
+        if (!busy && retryTimerId === null && !state.waitingGateReason && document.visibilityState !== 'hidden') {
           scheduleResume(350);
         }
       }
 
       function wakeUpIfNeeded(reason) {
-        if (!state.running || busy || navigationInFlight) return;
+        if (!isTabActive() || !state.running || busy || navigationInFlight) return;
+        if (pausedByHidden && document.visibilityState === 'visible') {
+          pausedByHidden = false;
+          addLog('切回前台，恢复自动浏览');
+          scheduleResume(250);
+          return;
+        }
         if (state.waitingGateReason) {
           if (!detectGateState() && hasMainOutletContent()) {
             state.waitingGateReason = '';
@@ -3642,8 +3769,10 @@
         window.addEventListener('storage', (event) => {
           if (event.key === KEY_STATE) {
             const latest = loadJson(storage, KEY_STATE, null);
-            if (latest && latest.running === false && state.running) {
+            if (latest && latest.running === false && isTabActive()) {
               bumpRunEpoch();
+              setTabActive(false);
+              pausedByHidden = false;
               lockManager.release();
               standbyByLock = false;
               navigationInFlight = false;
@@ -3651,15 +3780,10 @@
               syncUi();
               return;
             }
-            if (latest && latest.running === true && !state.running) {
-              reloadFromStorage();
-              scheduleResume(500);
-              return;
-            }
           }
-          if (event.key === KEY_LOCK && state.running && standbyByLock && !busy) {
+          if (event.key === KEY_LOCK && isTabActive() && state.running && standbyByLock && !busy) {
             void lockManager.tryAcquire().then((acquired) => {
-              if (acquired && state.running && standbyByLock && !busy) {
+              if (acquired && isTabActive() && state.running && standbyByLock && !busy) {
                 reloadFromStorage();
                 standbyByLock = false;
                 addLog('主控标签页已释放，接管自动浏览');
@@ -3685,7 +3809,8 @@
         if (watchdogTimerId === null) {
           watchdogTimerId = setInterval(() => {
             handlePossibleRouteChange();
-            if (!state.running) return;
+            if (!isTabActive() || !state.running) return;
+            if (document.visibilityState === 'hidden') return;
 
             if (state.waitingGateReason) {
               const gate = detectGateState();
@@ -3745,6 +3870,7 @@
             onSetReviewWaitMs: setReviewWaitMs,
             onToggleTheme: toggleTheme,
             getStandbyByLock: () => standbyByLock,
+            getIsTabActive: isTabActive,
           });
           navigatorCtrl = createDiscourseNavigator({
             pageWindow,
@@ -3763,12 +3889,18 @@
             getLastSpaListUrl: () => lastSpaListUrl,
             setLastSpaListUrl: (url) => { lastSpaListUrl = url; },
             onLockLost: handleLockLost,
+            onHiddenPause: (topicId) => {
+              pausedByHidden = true;
+              updateStatus(`帖子 ${topicId} 在后台，切回前台后继续阅读`);
+              addLog('标签页处于后台，暂停计数等待切回前台');
+              syncUi();
+            },
           });
 
           if (!panelCtrl.mount()) return;
           installRouteAndLifecycleWatchers();
 
-          if (state.running) {
+          if (state.running && isTabActive()) {
             if (state.cooldownUntil > Date.now()) {
               const remainMs = state.cooldownUntil - Date.now();
               const remainSec = Math.max(1, Math.round(remainMs / 1000));
