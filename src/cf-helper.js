@@ -53,6 +53,7 @@ export function createFrameChallengeHelper(pageWindow) {
   const frameShadowRoots = [];
   const frameClickRecords = new WeakMap();
   const maskedNativeStrings = new WeakMap();
+  const wrappedListenerMap = new WeakMap();
 
   function installToStringMask() {
     if (frameToStringPatchInstalled) return;
@@ -139,15 +140,19 @@ export function createFrameChallengeHelper(pageWindow) {
       apply(target, thisArg, args) {
         const listener = args[1];
         if (typeof listener === 'function') {
-          const wrappedListener = new ProxyCtor(listener, {
-            apply(fn, that, handlerArgs) {
-              if (frameSpoofTrusted && handlerArgs.length > 0 && handlerArgs[0]) {
-                handlerArgs[0] = wrapTrustedEvent(handlerArgs[0]);
-              }
-              return Reflect.apply(fn, that, handlerArgs);
-            },
-          });
-          registerMaskedFunction(wrappedListener, listener);
+          let wrappedListener = wrappedListenerMap.get(listener);
+          if (!wrappedListener) {
+            wrappedListener = new ProxyCtor(listener, {
+              apply(fn, that, handlerArgs) {
+                if (frameSpoofTrusted && handlerArgs.length > 0 && handlerArgs[0]) {
+                  handlerArgs[0] = wrapTrustedEvent(handlerArgs[0]);
+                }
+                return Reflect.apply(fn, that, handlerArgs);
+              },
+            });
+            registerMaskedFunction(wrappedListener, listener);
+            wrappedListenerMap.set(listener, wrappedListener);
+          }
           args[1] = wrappedListener;
         }
         return Reflect.apply(target, thisArg, args);
@@ -155,19 +160,40 @@ export function createFrameChallengeHelper(pageWindow) {
     });
     registerMaskedFunction(wrappedAdd, originalAdd);
     proto.addEventListener = wrappedAdd;
+
+    const originalRemove = proto.removeEventListener;
+    if (typeof originalRemove === 'function') {
+      const wrappedRemove = new ProxyCtor(originalRemove, {
+        apply(target, thisArg, args) {
+          const listener = args[1];
+          if (typeof listener === 'function') {
+            const wrapped = wrappedListenerMap.get(listener);
+            if (wrapped) args[1] = wrapped;
+          }
+          return Reflect.apply(target, thisArg, args);
+        },
+      });
+      registerMaskedFunction(wrappedRemove, originalRemove);
+      proto.removeEventListener = wrappedRemove;
+    }
+
     frameTrustedPatchInstalled = true;
 
     try {
       let probeTrusted = false;
       const probe = pageWindow.document.createElement('div');
-      probe.addEventListener('ld-auto-reader-probe', (event) => {
+      const probeHandler = (event) => {
         probeTrusted = event.isTrusted === true;
-      });
+      };
+      probe.addEventListener('ld-auto-reader-probe', probeHandler);
       frameSpoofTrusted = true;
       try {
         probe.dispatchEvent(new pageWindow.Event('ld-auto-reader-probe'));
       } finally {
         frameSpoofTrusted = false;
+      }
+      if (typeof probe.removeEventListener === 'function') {
+        probe.removeEventListener('ld-auto-reader-probe', probeHandler);
       }
       frameTrustedPatchEffective = probeTrusted;
     } catch {
@@ -256,8 +282,21 @@ export function createFrameChallengeHelper(pageWindow) {
         if (wrapped) return wrapped;
       }
       if (input.id) {
-        for (const label of pageWindow.document.querySelectorAll('label')) {
-          if (label.htmlFor === input.id) return label;
+        const roots = [];
+        if (typeof input.getRootNode === 'function') {
+          const rootNode = input.getRootNode();
+          if (rootNode && typeof rootNode.querySelectorAll === 'function') roots.push(rootNode);
+        }
+        for (const shadow of frameShadowRoots) {
+          if (shadow && !roots.includes(shadow)) roots.push(shadow);
+        }
+        if (pageWindow.document && !roots.includes(pageWindow.document)) {
+          roots.push(pageWindow.document);
+        }
+        for (const root of roots) {
+          for (const label of root.querySelectorAll('label')) {
+            if (label.htmlFor === input.id) return label;
+          }
         }
       }
     } catch {

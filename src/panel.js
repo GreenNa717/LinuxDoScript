@@ -15,6 +15,8 @@ export function createPanelController({
   onToggleTheme,
   getStandbyByLock,
   getIsTabActive,
+  doc = typeof document !== 'undefined' ? document : null,
+  win = typeof window !== 'undefined' ? window : null,
 }) {
   const { state, visited, saveState } = store;
 
@@ -458,8 +460,8 @@ export function createPanelController({
   function constrainPanelPosition(left, top) {
     const gap = CONFIG.panelViewportGapPx;
     const rect = host.getBoundingClientRect();
-    const maxLeft = Math.max(gap, window.innerWidth - rect.width - gap);
-    const maxTop = Math.max(gap, window.innerHeight - rect.height - gap);
+    const maxLeft = Math.max(gap, win.innerWidth - rect.width - gap);
+    const maxTop = Math.max(gap, win.innerHeight - rect.height - gap);
 
     return {
       left: Math.round(clamp(left, gap, maxLeft)),
@@ -529,16 +531,13 @@ export function createPanelController({
       drag = null;
     };
 
-    handle.addEventListener('pointermove', movePanel);
-    handle.addEventListener('pointerup', finishDrag);
-    handle.addEventListener('pointercancel', finishDrag);
-    window.addEventListener('pointermove', movePanel);
-    window.addEventListener('pointerup', finishDrag);
-    window.addEventListener('pointercancel', finishDrag);
+    win.addEventListener('pointermove', movePanel);
+    win.addEventListener('pointerup', finishDrag);
+    win.addEventListener('pointercancel', finishDrag);
     dragCleanup = () => {
-      window.removeEventListener('pointermove', movePanel);
-      window.removeEventListener('pointerup', finishDrag);
-      window.removeEventListener('pointercancel', finishDrag);
+      win.removeEventListener('pointermove', movePanel);
+      win.removeEventListener('pointerup', finishDrag);
+      win.removeEventListener('pointercancel', finishDrag);
     };
   }
 
@@ -558,7 +557,9 @@ export function createPanelController({
     saveState();
     applyPanelCollapsed();
     syncUi();
-    requestAnimationFrame(keepPanelInViewport);
+    if (win && typeof win.requestAnimationFrame === 'function') {
+      win.requestAnimationFrame(keepPanelInViewport);
+    }
   }
 
   function bindUiEvents() {
@@ -696,14 +697,14 @@ export function createPanelController({
   }
 
   function mount() {
-    if (document.getElementById(CONFIG.panelId)) return false;
+    if (!doc || doc.getElementById(CONFIG.panelId)) return false;
 
-    host = document.createElement('div');
+    host = doc.createElement('div');
     host.id = CONFIG.panelId;
     host.setAttribute('data-theme', state.theme);
     root = typeof host.attachShadow === 'function' ? host.attachShadow({ mode: 'open' }) : host;
     root.innerHTML = buildMarkup();
-    document.documentElement.appendChild(host);
+    doc.documentElement.appendChild(host);
 
     cacheUiRefs();
     bindUiEvents();
@@ -711,12 +712,12 @@ export function createPanelController({
     applyPanelCollapsed();
     applyPanelPosition();
     syncUi();
-    window.addEventListener('resize', keepPanelInViewport);
+    win.addEventListener('resize', keepPanelInViewport);
     return true;
   }
 
   function unmount() {
-    window.removeEventListener('resize', keepPanelInViewport);
+    if (win) win.removeEventListener('resize', keepPanelInViewport);
     if (dragCleanup) {
       dragCleanup();
       dragCleanup = null;

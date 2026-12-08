@@ -15,13 +15,19 @@ import { createSafeStorage, createStore, loadJson } from './storage.js';
 import { createUpdater, getCurrentVersion } from './updater.js';
 import { clamp, formatWaitMs, randomInt, wait, waitFor } from './utils.js';
 
-export function startLinuxDoRunner(pageWindow) {
-  const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const storage = createSafeStorage(pageWindow);
-  const store = createStore({ storage, isValidListUrl });
-  const { state, saveState, scheduleStateFlush, reloadFromStorage, rememberSkipped, failedTopicAttempts, resetAll } = store;
+const hookedHistories = new WeakSet();
 
-  const lockManager = createLockManager({
+export function createRunnerController(pageWindow, deps = {}) {
+  const win = deps.win || (typeof window !== 'undefined' ? window : pageWindow);
+  const doc = deps.doc || pageWindow.document || (typeof document !== 'undefined' ? document : null);
+  const loc = deps.loc || pageWindow.location || (typeof location !== 'undefined' ? location : { href: '' });
+
+  const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const storage = deps.storage || createSafeStorage(pageWindow);
+  const store = deps.store || createStore({ storage, isValidListUrl });
+  const { state, saveState, appendLog, reloadFromStorage, rememberSkipped, failedTopicAttempts, resetAll } = store;
+
+  const lockManager = deps.lockManager || createLockManager({
     storage,
     tabId: TAB_ID,
     lockKey: KEY_LOCK,
@@ -36,7 +42,7 @@ export function startLinuxDoRunner(pageWindow) {
   let retryDeadline = 0;
   let watchdogTimerId = null;
   let navigationInFlight = false;
-  let lastObservedHref = location.href;
+  let lastObservedHref = loc.href || '';
   let lastSpaListUrl = '';
   let standbyByLock = false;
   let pausedByHidden = false;
@@ -80,11 +86,7 @@ export function startLinuxDoRunner(pageWindow) {
     const mm = String(now.getMinutes()).padStart(2, '0');
     const ss = String(now.getSeconds()).padStart(2, '0');
     const entry = `${hh}:${mm}:${ss} ${message}`;
-    state.logs.push(entry);
-    while (state.logs.length > CONFIG.maxLogs) {
-      state.logs.shift();
-    }
-    scheduleStateFlush();
+    appendLog(entry);
     if (panelCtrl) panelCtrl.renderLogs();
   }
 
@@ -147,7 +149,7 @@ export function startLinuxDoRunner(pageWindow) {
     setTimeout(() => {
       navigationInFlight = false;
     }, CONFIG.pageReadyTimeoutMs);
-    location.href = url;
+    loc.href = url;
   }
 
   function handleLockLost() {
@@ -318,12 +320,29 @@ export function startLinuxDoRunner(pageWindow) {
     syncUi();
   }
 
-  function start() {
+  async function start() {
     bumpRunEpoch();
     setTabActive(true);
     pausedByHidden = false;
     gateBridge.stopAutoClick();
     navigationInFlight = false;
+
+    const acquired = await lockManager.tryAcquire();
+    if (!isTabActive()) {
+      if (acquired) lockManager.release();
+      return;
+    }
+
+    // 抢锁后再重载存储：若锁被占用，绝不能在待命前清零主控标签页的冷却或计数状态
+    reloadFromStorage();
+    if (!acquired) {
+      standbyByLock = true;
+      updateStatus('待命中：其他标签页正在执行自动浏览');
+      addLog('已有其他标签页在运行，本页进入待命');
+      syncUi();
+      return;
+    }
+
     standbyByLock = false;
     state.listSweepTriedCount = 0;
     state.sameTopicRepeatCount = 0;
@@ -335,7 +354,7 @@ export function startLinuxDoRunner(pageWindow) {
     state.cooldownReason = '';
     state.waitingGateReason = '';
     state.lastStopReason = '';
-    state.listUrl = pickListUrl(state);
+    state.listUrl = pickListUrl(state, loc.origin || undefined);
     state.statusText = `运行中，准备开始 | 已浏览 ${state.totalViewed} 篇`;
     addLog('开始自动浏览');
     saveState();
@@ -379,7 +398,11 @@ export function startLinuxDoRunner(pageWindow) {
     const nextValue = Number.isFinite(parsedSeconds)
       ? clamp(parsedSeconds * 1000, CONFIG.minReviewWaitMs, CONFIG.maxReviewWaitMs)
       : state.reviewWaitMs;
-    if (nextValue === state.reviewWaitMs) return;
+    if (nextValue === state.reviewWaitMs) {
+      // 无效或超界输入即使未改变状态，也要把 UI 输入框回弹到合法值
+      syncUi();
+      return;
+    }
     state.reviewWaitMs = nextValue;
     updateStatus(`停留时间已设置为 ${formatWaitMs(nextValue)}`);
     saveState();
@@ -395,7 +418,7 @@ export function startLinuxDoRunner(pageWindow) {
 
   async function run() {
     if (busy || !state.running || !isTabActive()) return;
-    if (document.visibilityState === 'hidden') {
+    if (doc && doc.visibilityState === 'hidden') {
       pausedByHidden = true;
       updateStatus('页面在后台，切回前台后自动继续');
       syncUi();
@@ -483,19 +506,19 @@ export function startLinuxDoRunner(pageWindow) {
   }
 
   function handlePossibleRouteChange() {
-    if (location.href === lastObservedHref) return;
+    if (loc.href === lastObservedHref) return;
     const prevTopicId = lastObservedHref;
-    lastObservedHref = location.href;
+    lastObservedHref = loc.href;
 
     const prevMatch = prevTopicId.match(/\/t\/[^/]+\/(\d+)(?:\/|$)/);
-    const nextMatch = location.href.match(/\/t\/[^/]+\/(\d+)(?:\/|$)/);
+    const nextMatch = (loc.href || '').match(/\/t\/[^/]+\/(\d+)(?:\/|$)/);
     if (navigationInFlight && prevMatch && nextMatch && prevMatch[1] === nextMatch[1]) {
       return;
     }
 
     navigationInFlight = false;
     if (!isTabActive() || !state.running) return;
-    if (state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
+    if (state.waitingGateReason && !detectGateState(doc, loc) && hasMainOutletContent(doc)) {
       state.waitingGateReason = '';
       saveState();
       gateBridge.stopAutoClick();
@@ -503,21 +526,21 @@ export function startLinuxDoRunner(pageWindow) {
       scheduleResume(400);
       return;
     }
-    if (!busy && retryTimerId === null && !state.waitingGateReason && document.visibilityState !== 'hidden') {
+    if (!busy && retryTimerId === null && !state.waitingGateReason && (!doc || doc.visibilityState !== 'hidden')) {
       scheduleResume(350);
     }
   }
 
   function wakeUpIfNeeded(reason) {
     if (!isTabActive() || !state.running || busy || navigationInFlight) return;
-    if (pausedByHidden && document.visibilityState === 'visible') {
+    if (pausedByHidden && (!doc || doc.visibilityState === 'visible')) {
       pausedByHidden = false;
       addLog('切回前台，恢复自动浏览');
       scheduleResume(250);
       return;
     }
     if (state.waitingGateReason) {
-      if (!detectGateState() && hasMainOutletContent()) {
+      if (!detectGateState(doc, loc) && hasMainOutletContent(doc)) {
         state.waitingGateReason = '';
         saveState();
         gateBridge.stopAutoClick();
@@ -535,33 +558,46 @@ export function startLinuxDoRunner(pageWindow) {
     if (watchersInstalled) return;
     watchersInstalled = true;
 
-    if (!pageWindow.__ldAutoReaderRouteHooked) {
-      pageWindow.__ldAutoReaderRouteHooked = true;
+    if (pageWindow.history && !hookedHistories.has(pageWindow.history)) {
+      hookedHistories.add(pageWindow.history);
       const wrapHistory = (methodName) => {
         const original = pageWindow.history && pageWindow.history[methodName];
         if (typeof original !== 'function') return;
         pageWindow.history[methodName] = function (...args) {
           const result = original.apply(this, args);
-          document.dispatchEvent(new Event('ld-auto-reader-route'));
+          if (doc && typeof doc.dispatchEvent === 'function' && typeof Event === 'function') {
+            doc.dispatchEvent(new Event('ld-auto-reader-route'));
+          }
           return result;
         };
       };
       wrapHistory('pushState');
       wrapHistory('replaceState');
-      pageWindow.addEventListener('popstate', () => {
-        document.dispatchEvent(new Event('ld-auto-reader-route'));
-      });
+      if (typeof pageWindow.addEventListener === 'function') {
+        pageWindow.addEventListener('popstate', () => {
+          if (doc && typeof doc.dispatchEvent === 'function' && typeof Event === 'function') {
+            doc.dispatchEvent(new Event('ld-auto-reader-route'));
+          }
+        });
+      }
     }
 
-    document.addEventListener('ld-auto-reader-route', handlePossibleRouteChange);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        wakeUpIfNeeded('切回前台，恢复检查');
-      }
-    });
-    window.addEventListener('pageshow', () => wakeUpIfNeeded('页面重新激活，恢复检查'));
-    window.addEventListener('online', () => wakeUpIfNeeded('网络恢复，恢复检查'));
-    window.addEventListener('storage', (event) => {
+    if (doc && typeof doc.addEventListener === 'function') {
+      doc.addEventListener('ld-auto-reader-route', handlePossibleRouteChange);
+      doc.addEventListener('visibilitychange', () => {
+        if (doc.visibilityState === 'visible') {
+          wakeUpIfNeeded('切回前台，恢复检查');
+        }
+      });
+    }
+    const onPageShow = () => {
+      // bfcache 恢复时 URL 未必变化，必须复位 navigationInFlight 防止永久锁死
+      navigationInFlight = false;
+      wakeUpIfNeeded('页面重新激活，恢复检查');
+    };
+    win.addEventListener('pageshow', onPageShow);
+    win.addEventListener('online', () => wakeUpIfNeeded('网络恢复，恢复检查'));
+    win.addEventListener('storage', (event) => {
       if (event.key === KEY_STATE) {
         const latest = loadJson(storage, KEY_STATE, null);
         if (latest && latest.running === false && isTabActive()) {
@@ -594,9 +630,10 @@ export function startLinuxDoRunner(pageWindow) {
       saveState();
       lockManager.release();
     };
-    window.addEventListener('beforeunload', onUnload);
-    window.addEventListener('pagehide', onUnload);
-    if (pageWindow && pageWindow !== window && typeof pageWindow.addEventListener === 'function') {
+    win.addEventListener('beforeunload', onUnload);
+    win.addEventListener('pagehide', onUnload);
+    if (pageWindow && pageWindow !== win && typeof pageWindow.addEventListener === 'function') {
+      pageWindow.addEventListener('pageshow', onPageShow);
       pageWindow.addEventListener('beforeunload', onUnload);
       pageWindow.addEventListener('pagehide', onUnload);
     }
@@ -605,11 +642,11 @@ export function startLinuxDoRunner(pageWindow) {
       watchdogTimerId = setInterval(() => {
         handlePossibleRouteChange();
         if (!isTabActive() || !state.running) return;
-        if (document.visibilityState === 'hidden') return;
+        if (doc && doc.visibilityState === 'hidden') return;
 
         if (state.waitingGateReason) {
-          const gate = detectGateState();
-          if (!gate && hasMainOutletContent()) {
+          const gate = detectGateState(doc, loc);
+          if (!gate && hasMainOutletContent(doc)) {
             state.waitingGateReason = '';
             saveState();
             gateBridge.stopAutoClick();
@@ -621,7 +658,7 @@ export function startLinuxDoRunner(pageWindow) {
 
         if (standbyByLock) {
           void lockManager.tryAcquire().then((acquired) => {
-            if (acquired && state.running && standbyByLock && !busy) {
+            if (acquired && isTabActive() && state.running && standbyByLock && !busy) {
               reloadFromStorage();
               standbyByLock = false;
               addLog('接管自动化主控权，继续浏览');
@@ -653,11 +690,11 @@ export function startLinuxDoRunner(pageWindow) {
 
     const mountAfterReady = () => {
       updater = createUpdater({ state, saveState, addLog, syncUi });
-      panelCtrl = createPanelController({
+      panelCtrl = deps.panelCtrl || createPanelController({
         store,
         updater,
         getCurrentVersion,
-        onStart: start,
+        onStart: () => { void start(); },
         onStop: () => stop(),
         onReset: resetCache,
         onSetListMode: setListMode,
@@ -666,8 +703,10 @@ export function startLinuxDoRunner(pageWindow) {
         onToggleTheme: toggleTheme,
         getStandbyByLock: () => standbyByLock,
         getIsTabActive: isTabActive,
+        doc,
+        win,
       });
-      navigatorCtrl = createDiscourseNavigator({
+      navigatorCtrl = deps.navigatorCtrl || createDiscourseNavigator({
         pageWindow,
         store,
         lockManager,
@@ -713,12 +752,44 @@ export function startLinuxDoRunner(pageWindow) {
       updater.scheduleAutoUpdateCheck();
     };
 
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', mountAfterReady, { once: true });
+    if (doc && doc.readyState === 'loading') {
+      doc.addEventListener('DOMContentLoaded', mountAfterReady, { once: true });
       return;
     }
     mountAfterReady();
   }
 
-  init();
+  function destroy() {
+    bumpRunEpoch();
+    if (watchdogTimerId !== null) {
+      clearInterval(watchdogTimerId);
+      watchdogTimerId = null;
+    }
+    if (panelCtrl && typeof panelCtrl.unmount === 'function') {
+      panelCtrl.unmount();
+    }
+    lockManager.release();
+  }
+
+  return {
+    init,
+    destroy,
+    start,
+    stop,
+    setReviewWaitMs,
+    getState: () => state,
+    getFlags: () => ({
+      busy,
+      standbyByLock,
+      navigationInFlight,
+      pausedByHidden,
+      tabActive: isTabActive(),
+    }),
+  };
+}
+
+export function startLinuxDoRunner(pageWindow) {
+  const controller = createRunnerController(pageWindow);
+  controller.init();
+  return controller;
 }

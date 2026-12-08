@@ -51,10 +51,22 @@ test('createFrameChallengeHelper masks Function.prototype.toString and spoofs is
   }
   nativeAddEventListener.toString = () => 'function addEventListener() { [native code] }';
 
+  function nativeRemoveEventListener(type, fn) {
+    const list = listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  nativeRemoveEventListener.toString = () => 'function removeEventListener() { [native code] }';
+
+  const shadowLabels = [
+    { htmlFor: 'cf-shadow-id', id: 'lbl', getBoundingClientRect: () => ({ left: 10, top: 20, width: 60, height: 22 }), dispatchEvent() {} },
+  ];
+
   function nativeAttachShadow(opts) {
     return {
       mode: opts.mode,
-      querySelectorAll: () => [checkbox],
+      querySelectorAll: (sel) => (sel === 'label' ? shadowLabels : [checkbox]),
     };
   }
   nativeAttachShadow.toString = () => 'function attachShadow() { [native code] }';
@@ -78,6 +90,7 @@ test('createFrameChallengeHelper masks Function.prototype.toString and spoofs is
 
   function MockEventTarget() {}
   MockEventTarget.prototype.addEventListener = nativeAddEventListener;
+  MockEventTarget.prototype.removeEventListener = nativeRemoveEventListener;
 
   function MockElement() {}
   MockElement.prototype.attachShadow = nativeAttachShadow;
@@ -154,6 +167,14 @@ test('createFrameChallengeHelper masks Function.prototype.toString and spoofs is
     MockFunction.prototype.toString.call(MockFunction.prototype.toString),
     'function toString() { [native code] }',
   );
+
+  // Verify removeEventListener properly detaches wrapped listeners
+  let removableFired = false;
+  const removableFn = () => { removableFired = true; };
+  MockEventTarget.prototype.addEventListener.call({}, 'custom-rm', removableFn);
+  MockEventTarget.prototype.removeEventListener.call({}, 'custom-rm', removableFn);
+  assert.equal((listeners.get('custom-rm') || []).length, 0);
+  assert.equal(removableFired, false);
 
   // Register a click listener via patched addEventListener on a closed shadow root
   MockElement.prototype.attachShadow.call({}, { mode: 'closed' });

@@ -196,6 +196,7 @@ export function createStore({ storage, isValidListUrl }) {
   const visited = new Set(loadVisitedArray());
   const skippedTopics = loadSkippedMap();
   const failedTopicAttempts = new Map();
+  let pendingLogs = [];
   let flushTimerId = null;
 
   function loadVisitedArray() {
@@ -227,6 +228,7 @@ export function createStore({ storage, isValidListUrl }) {
 
   function saveState() {
     clearScheduledFlush();
+    pendingLogs = [];
     return saveJson(storage, KEY_STATE, state);
   }
 
@@ -234,13 +236,31 @@ export function createStore({ storage, isValidListUrl }) {
     if (flushTimerId !== null) return;
     flushTimerId = setTimeout(() => {
       flushTimerId = null;
+      pendingLogs = [];
       saveJson(storage, KEY_STATE, state);
     }, CONFIG.logFlushDelayMs);
   }
 
+  function appendLog(entry) {
+    state.logs.push(entry);
+    while (state.logs.length > CONFIG.maxLogs) {
+      state.logs.shift();
+    }
+    pendingLogs.push(entry);
+    while (pendingLogs.length > CONFIG.maxLogs) {
+      pendingLogs.shift();
+    }
+    scheduleStateFlush();
+  }
+
   function reloadFromStorage() {
     clearScheduledFlush();
+    const unsaved = pendingLogs.slice();
+    pendingLogs = [];
     const latestState = normalizeStateObject(loadJson(storage, KEY_STATE, createDefaultState()), isValidListUrl);
+    if (unsaved.length > 0) {
+      latestState.logs = [...latestState.logs, ...unsaved].slice(-CONFIG.maxLogs);
+    }
     Object.assign(state, latestState);
 
     visited.clear();
@@ -315,6 +335,7 @@ export function createStore({ storage, isValidListUrl }) {
     failedTopicAttempts,
     saveState,
     scheduleStateFlush,
+    appendLog,
     clearScheduledFlush,
     reloadFromStorage,
     rememberVisited,

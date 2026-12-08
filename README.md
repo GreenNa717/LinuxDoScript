@@ -6,17 +6,17 @@
 
 源码采用零外部依赖的 ES Module 模块化拆分，构建后输出单文件 [`linuxdo-auto-reader.user.js`](./linuxdo-auto-reader.user.js) 以兼容油猴生态的 `@updateURL` / `@downloadURL` 安装与更新机制：
 
-- [`src/meta.js`](./src/meta.js)：脚本头元数据、全局配置项与选择器常量
+- [`src/meta.js`](./src/meta.js)：脚本版本号、全局配置项与选择器常量
 - [`src/utils.js`](./src/utils.js)：通用工具函数与 `requestAnimationFrame` 节流的 `waitFor` 观察器
 - [`src/storage.js`](./src/storage.js)：带异常保护的存储封装、日志延迟批量落盘、800 条 LRU 已读记录与跨标签进度重载
 - [`src/lock.js`](./src/lock.js)：跨标签页锁（优先使用 `navigator.locks` Web Locks API，不支持时降级 `localStorage` 租约锁并支持失锁退让）
 - [`src/cf-helper.js`](./src/cf-helper.js)：`challenges.cloudflare.com` 子框架辅助点击与顶层授权桥接
 - [`src/discourse.js`](./src/discourse.js)：Discourse 列表轮换、公告栏安全过滤、SPA 路由跳转与普通/深读滚动策略
-- [`src/updater.js`](./src/updater.js)：基于 HTTP `Range` 优先的头部元数据更新检测与版本比对
+- [`src/updater.js`](./src/updater.js)：基于 HTTP `Range` 优先的头部元数据更新检测与支持预发布后缀的 SemVer 版本比对
 - [`src/panel.js`](./src/panel.js)：基于开放式 `Shadow DOM` 样式隔离的可折叠、可拖拽数据看板
-- [`src/runner.js`](./src/runner.js)：主循环调度、看门狗、风控冷却与跨标签生命周期联动
+- [`src/runner.js`](./src/runner.js)：主循环调度、看门狗、风控冷却、bfcache 恢复与单标签激活态管理
 - [`src/main.js`](./src/main.js)：入口环境分流与严格非目标站点隔离门控
-- [`scripts/build.mjs`](./scripts/build.mjs) / [`scripts/check.mjs`](./scripts/check.mjs)：零依赖打包与一致性校验脚本
+- [`scripts/build.mjs`](./scripts/build.mjs) / [`scripts/check.mjs`](./scripts/check.mjs)：脚本头拼装、零依赖打包与一致性校验脚本
 - [`tests/`](./tests/)：`node:test` 单元测试集与本地 HTTPS + 无头 Chrome 端到端测试（`tests/e2e.mjs`）
 
 ## 功能特性

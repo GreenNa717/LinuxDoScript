@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Auto Reader
 // @namespace    https://linux.do/
-// @version      2.0.1
+// @version      2.0.2
 // @description  全自动浏览 Linux.do 未读帖子，支持多列表智能轮换、长帖深读（连续懒加载下拉刷楼层）、跨标签页原子互斥、Cloudflare 人机验证跨站隔离与框架内辅助点击、可恢复风控/限流自动冷却续跑、自适应阅读滚动、Shadow DOM 数据看板与增量更新检测。
 // @match        https://linux.do/*
 // @match        https://challenges.cloudflare.com/*
@@ -32,7 +32,7 @@
 
   // === module: ./meta.js ===
   __factories['./meta.js'] = function () {
-    const VERSION = '2.0.1';
+    const VERSION = '2.0.2';
 
     const CONFIG = {
       autoListPaths: ['/unseen', '/new', '/unread'],
@@ -365,6 +365,7 @@
       const frameShadowRoots = [];
       const frameClickRecords = new WeakMap();
       const maskedNativeStrings = new WeakMap();
+      const wrappedListenerMap = new WeakMap();
 
       function installToStringMask() {
         if (frameToStringPatchInstalled) return;
@@ -451,15 +452,19 @@
           apply(target, thisArg, args) {
             const listener = args[1];
             if (typeof listener === 'function') {
-              const wrappedListener = new ProxyCtor(listener, {
-                apply(fn, that, handlerArgs) {
-                  if (frameSpoofTrusted && handlerArgs.length > 0 && handlerArgs[0]) {
-                    handlerArgs[0] = wrapTrustedEvent(handlerArgs[0]);
-                  }
-                  return Reflect.apply(fn, that, handlerArgs);
-                },
-              });
-              registerMaskedFunction(wrappedListener, listener);
+              let wrappedListener = wrappedListenerMap.get(listener);
+              if (!wrappedListener) {
+                wrappedListener = new ProxyCtor(listener, {
+                  apply(fn, that, handlerArgs) {
+                    if (frameSpoofTrusted && handlerArgs.length > 0 && handlerArgs[0]) {
+                      handlerArgs[0] = wrapTrustedEvent(handlerArgs[0]);
+                    }
+                    return Reflect.apply(fn, that, handlerArgs);
+                  },
+                });
+                registerMaskedFunction(wrappedListener, listener);
+                wrappedListenerMap.set(listener, wrappedListener);
+              }
               args[1] = wrappedListener;
             }
             return Reflect.apply(target, thisArg, args);
@@ -467,19 +472,40 @@
         });
         registerMaskedFunction(wrappedAdd, originalAdd);
         proto.addEventListener = wrappedAdd;
+
+        const originalRemove = proto.removeEventListener;
+        if (typeof originalRemove === 'function') {
+          const wrappedRemove = new ProxyCtor(originalRemove, {
+            apply(target, thisArg, args) {
+              const listener = args[1];
+              if (typeof listener === 'function') {
+                const wrapped = wrappedListenerMap.get(listener);
+                if (wrapped) args[1] = wrapped;
+              }
+              return Reflect.apply(target, thisArg, args);
+            },
+          });
+          registerMaskedFunction(wrappedRemove, originalRemove);
+          proto.removeEventListener = wrappedRemove;
+        }
+
         frameTrustedPatchInstalled = true;
 
         try {
           let probeTrusted = false;
           const probe = pageWindow.document.createElement('div');
-          probe.addEventListener('ld-auto-reader-probe', (event) => {
+          const probeHandler = (event) => {
             probeTrusted = event.isTrusted === true;
-          });
+          };
+          probe.addEventListener('ld-auto-reader-probe', probeHandler);
           frameSpoofTrusted = true;
           try {
             probe.dispatchEvent(new pageWindow.Event('ld-auto-reader-probe'));
           } finally {
             frameSpoofTrusted = false;
+          }
+          if (typeof probe.removeEventListener === 'function') {
+            probe.removeEventListener('ld-auto-reader-probe', probeHandler);
           }
           frameTrustedPatchEffective = probeTrusted;
         } catch {
@@ -568,8 +594,21 @@
             if (wrapped) return wrapped;
           }
           if (input.id) {
-            for (const label of pageWindow.document.querySelectorAll('label')) {
-              if (label.htmlFor === input.id) return label;
+            const roots = [];
+            if (typeof input.getRootNode === 'function') {
+              const rootNode = input.getRootNode();
+              if (rootNode && typeof rootNode.querySelectorAll === 'function') roots.push(rootNode);
+            }
+            for (const shadow of frameShadowRoots) {
+              if (shadow && !roots.includes(shadow)) roots.push(shadow);
+            }
+            if (pageWindow.document && !roots.includes(pageWindow.document)) {
+              roots.push(pageWindow.document);
+            }
+            for (const root of roots) {
+              for (const label of root.querySelectorAll('label')) {
+                if (label.htmlFor === input.id) return label;
+              }
             }
           }
         } catch {
@@ -1534,7 +1573,7 @@
           const step = Math.max(480, Math.floor(window.innerHeight * 0.85));
           const maxTop = Math.max(0, totalHeight - window.innerHeight);
           const nextTop = Math.min(maxTop, window.scrollY + step);
-          window.scrollTo({ top: nextTop, behavior: 'auto' });
+          window.scrollTo({ top: nextTop, behavior: 'smooth' });
           updateStatus(`深读帖子 ${topicId}（第 ${pass} 屏）`);
 
           const atBottom = nextTop >= maxTop - 24;
@@ -1656,7 +1695,7 @@
               if (!isRunActive(epoch)) return false;
               const ratio = i === passes ? 1 : clamp((i / passes) * (0.9 + Math.random() * 0.15), 0.1, 1);
               const nextTop = Math.round(currentScrollable * ratio);
-              window.scrollTo({ top: nextTop, behavior: 'auto' });
+              window.scrollTo({ top: nextTop, behavior: 'smooth' });
               const scrollPause = randomInt(CONFIG.scrollIntervalMinMs, CONFIG.scrollIntervalMaxMs);
               if (!(await waitEpoch(scrollPause, epoch))) return false;
             }
@@ -1897,6 +1936,7 @@
       const visited = new Set(loadVisitedArray());
       const skippedTopics = loadSkippedMap();
       const failedTopicAttempts = new Map();
+      let pendingLogs = [];
       let flushTimerId = null;
 
       function loadVisitedArray() {
@@ -1928,6 +1968,7 @@
 
       function saveState() {
         clearScheduledFlush();
+        pendingLogs = [];
         return saveJson(storage, KEY_STATE, state);
       }
 
@@ -1935,13 +1976,31 @@
         if (flushTimerId !== null) return;
         flushTimerId = setTimeout(() => {
           flushTimerId = null;
+          pendingLogs = [];
           saveJson(storage, KEY_STATE, state);
         }, CONFIG.logFlushDelayMs);
       }
 
+      function appendLog(entry) {
+        state.logs.push(entry);
+        while (state.logs.length > CONFIG.maxLogs) {
+          state.logs.shift();
+        }
+        pendingLogs.push(entry);
+        while (pendingLogs.length > CONFIG.maxLogs) {
+          pendingLogs.shift();
+        }
+        scheduleStateFlush();
+      }
+
       function reloadFromStorage() {
         clearScheduledFlush();
+        const unsaved = pendingLogs.slice();
+        pendingLogs = [];
         const latestState = normalizeStateObject(loadJson(storage, KEY_STATE, createDefaultState()), isValidListUrl);
+        if (unsaved.length > 0) {
+          latestState.logs = [...latestState.logs, ...unsaved].slice(-CONFIG.maxLogs);
+        }
         Object.assign(state, latestState);
 
         visited.clear();
@@ -2016,6 +2075,7 @@
         failedTopicAttempts,
         saveState,
         scheduleStateFlush,
+        appendLog,
         clearScheduledFlush,
         reloadFromStorage,
         rememberVisited,
@@ -2193,6 +2253,8 @@
       onToggleTheme,
       getStandbyByLock,
       getIsTabActive,
+      doc = typeof document !== 'undefined' ? document : null,
+      win = typeof window !== 'undefined' ? window : null,
     }) {
       const { state, visited, saveState } = store;
 
@@ -2636,8 +2698,8 @@
       function constrainPanelPosition(left, top) {
         const gap = CONFIG.panelViewportGapPx;
         const rect = host.getBoundingClientRect();
-        const maxLeft = Math.max(gap, window.innerWidth - rect.width - gap);
-        const maxTop = Math.max(gap, window.innerHeight - rect.height - gap);
+        const maxLeft = Math.max(gap, win.innerWidth - rect.width - gap);
+        const maxTop = Math.max(gap, win.innerHeight - rect.height - gap);
 
         return {
           left: Math.round(clamp(left, gap, maxLeft)),
@@ -2707,16 +2769,13 @@
           drag = null;
         };
 
-        handle.addEventListener('pointermove', movePanel);
-        handle.addEventListener('pointerup', finishDrag);
-        handle.addEventListener('pointercancel', finishDrag);
-        window.addEventListener('pointermove', movePanel);
-        window.addEventListener('pointerup', finishDrag);
-        window.addEventListener('pointercancel', finishDrag);
+        win.addEventListener('pointermove', movePanel);
+        win.addEventListener('pointerup', finishDrag);
+        win.addEventListener('pointercancel', finishDrag);
         dragCleanup = () => {
-          window.removeEventListener('pointermove', movePanel);
-          window.removeEventListener('pointerup', finishDrag);
-          window.removeEventListener('pointercancel', finishDrag);
+          win.removeEventListener('pointermove', movePanel);
+          win.removeEventListener('pointerup', finishDrag);
+          win.removeEventListener('pointercancel', finishDrag);
         };
       }
 
@@ -2736,7 +2795,9 @@
         saveState();
         applyPanelCollapsed();
         syncUi();
-        requestAnimationFrame(keepPanelInViewport);
+        if (win && typeof win.requestAnimationFrame === 'function') {
+          win.requestAnimationFrame(keepPanelInViewport);
+        }
       }
 
       function bindUiEvents() {
@@ -2874,14 +2935,14 @@
       }
 
       function mount() {
-        if (document.getElementById(CONFIG.panelId)) return false;
+        if (!doc || doc.getElementById(CONFIG.panelId)) return false;
 
-        host = document.createElement('div');
+        host = doc.createElement('div');
         host.id = CONFIG.panelId;
         host.setAttribute('data-theme', state.theme);
         root = typeof host.attachShadow === 'function' ? host.attachShadow({ mode: 'open' }) : host;
         root.innerHTML = buildMarkup();
-        document.documentElement.appendChild(host);
+        doc.documentElement.appendChild(host);
 
         cacheUiRefs();
         bindUiEvents();
@@ -2889,12 +2950,12 @@
         applyPanelCollapsed();
         applyPanelPosition();
         syncUi();
-        window.addEventListener('resize', keepPanelInViewport);
+        win.addEventListener('resize', keepPanelInViewport);
         return true;
       }
 
       function unmount() {
-        window.removeEventListener('resize', keepPanelInViewport);
+        if (win) win.removeEventListener('resize', keepPanelInViewport);
         if (dragCleanup) {
           dragCleanup();
           dragCleanup = null;
@@ -3220,13 +3281,19 @@
     const { createSafeStorage, createStore, loadJson } = __require('./storage.js');
     const { createUpdater, getCurrentVersion } = __require('./updater.js');
     const { clamp, formatWaitMs, randomInt, wait, waitFor } = __require('./utils.js');
-    function startLinuxDoRunner(pageWindow) {
-      const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      const storage = createSafeStorage(pageWindow);
-      const store = createStore({ storage, isValidListUrl });
-      const { state, saveState, scheduleStateFlush, reloadFromStorage, rememberSkipped, failedTopicAttempts, resetAll } = store;
+    const hookedHistories = new WeakSet();
 
-      const lockManager = createLockManager({
+    function createRunnerController(pageWindow, deps = {}) {
+      const win = deps.win || (typeof window !== 'undefined' ? window : pageWindow);
+      const doc = deps.doc || pageWindow.document || (typeof document !== 'undefined' ? document : null);
+      const loc = deps.loc || pageWindow.location || (typeof location !== 'undefined' ? location : { href: '' });
+
+      const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const storage = deps.storage || createSafeStorage(pageWindow);
+      const store = deps.store || createStore({ storage, isValidListUrl });
+      const { state, saveState, appendLog, reloadFromStorage, rememberSkipped, failedTopicAttempts, resetAll } = store;
+
+      const lockManager = deps.lockManager || createLockManager({
         storage,
         tabId: TAB_ID,
         lockKey: KEY_LOCK,
@@ -3241,7 +3308,7 @@
       let retryDeadline = 0;
       let watchdogTimerId = null;
       let navigationInFlight = false;
-      let lastObservedHref = location.href;
+      let lastObservedHref = loc.href || '';
       let lastSpaListUrl = '';
       let standbyByLock = false;
       let pausedByHidden = false;
@@ -3285,11 +3352,7 @@
         const mm = String(now.getMinutes()).padStart(2, '0');
         const ss = String(now.getSeconds()).padStart(2, '0');
         const entry = `${hh}:${mm}:${ss} ${message}`;
-        state.logs.push(entry);
-        while (state.logs.length > CONFIG.maxLogs) {
-          state.logs.shift();
-        }
-        scheduleStateFlush();
+        appendLog(entry);
         if (panelCtrl) panelCtrl.renderLogs();
       }
 
@@ -3352,7 +3415,7 @@
         setTimeout(() => {
           navigationInFlight = false;
         }, CONFIG.pageReadyTimeoutMs);
-        location.href = url;
+        loc.href = url;
       }
 
       function handleLockLost() {
@@ -3523,12 +3586,29 @@
         syncUi();
       }
 
-      function start() {
+      async function start() {
         bumpRunEpoch();
         setTabActive(true);
         pausedByHidden = false;
         gateBridge.stopAutoClick();
         navigationInFlight = false;
+
+        const acquired = await lockManager.tryAcquire();
+        if (!isTabActive()) {
+          if (acquired) lockManager.release();
+          return;
+        }
+
+        // 抢锁后再重载存储：若锁被占用，绝不能在待命前清零主控标签页的冷却或计数状态
+        reloadFromStorage();
+        if (!acquired) {
+          standbyByLock = true;
+          updateStatus('待命中：其他标签页正在执行自动浏览');
+          addLog('已有其他标签页在运行，本页进入待命');
+          syncUi();
+          return;
+        }
+
         standbyByLock = false;
         state.listSweepTriedCount = 0;
         state.sameTopicRepeatCount = 0;
@@ -3540,7 +3620,7 @@
         state.cooldownReason = '';
         state.waitingGateReason = '';
         state.lastStopReason = '';
-        state.listUrl = pickListUrl(state);
+        state.listUrl = pickListUrl(state, loc.origin || undefined);
         state.statusText = `运行中，准备开始 | 已浏览 ${state.totalViewed} 篇`;
         addLog('开始自动浏览');
         saveState();
@@ -3584,7 +3664,11 @@
         const nextValue = Number.isFinite(parsedSeconds)
           ? clamp(parsedSeconds * 1000, CONFIG.minReviewWaitMs, CONFIG.maxReviewWaitMs)
           : state.reviewWaitMs;
-        if (nextValue === state.reviewWaitMs) return;
+        if (nextValue === state.reviewWaitMs) {
+          // 无效或超界输入即使未改变状态，也要把 UI 输入框回弹到合法值
+          syncUi();
+          return;
+        }
         state.reviewWaitMs = nextValue;
         updateStatus(`停留时间已设置为 ${formatWaitMs(nextValue)}`);
         saveState();
@@ -3600,7 +3684,7 @@
 
       async function run() {
         if (busy || !state.running || !isTabActive()) return;
-        if (document.visibilityState === 'hidden') {
+        if (doc && doc.visibilityState === 'hidden') {
           pausedByHidden = true;
           updateStatus('页面在后台，切回前台后自动继续');
           syncUi();
@@ -3688,19 +3772,19 @@
       }
 
       function handlePossibleRouteChange() {
-        if (location.href === lastObservedHref) return;
+        if (loc.href === lastObservedHref) return;
         const prevTopicId = lastObservedHref;
-        lastObservedHref = location.href;
+        lastObservedHref = loc.href;
 
         const prevMatch = prevTopicId.match(/\/t\/[^/]+\/(\d+)(?:\/|$)/);
-        const nextMatch = location.href.match(/\/t\/[^/]+\/(\d+)(?:\/|$)/);
+        const nextMatch = (loc.href || '').match(/\/t\/[^/]+\/(\d+)(?:\/|$)/);
         if (navigationInFlight && prevMatch && nextMatch && prevMatch[1] === nextMatch[1]) {
           return;
         }
 
         navigationInFlight = false;
         if (!isTabActive() || !state.running) return;
-        if (state.waitingGateReason && !detectGateState() && hasMainOutletContent()) {
+        if (state.waitingGateReason && !detectGateState(doc, loc) && hasMainOutletContent(doc)) {
           state.waitingGateReason = '';
           saveState();
           gateBridge.stopAutoClick();
@@ -3708,21 +3792,21 @@
           scheduleResume(400);
           return;
         }
-        if (!busy && retryTimerId === null && !state.waitingGateReason && document.visibilityState !== 'hidden') {
+        if (!busy && retryTimerId === null && !state.waitingGateReason && (!doc || doc.visibilityState !== 'hidden')) {
           scheduleResume(350);
         }
       }
 
       function wakeUpIfNeeded(reason) {
         if (!isTabActive() || !state.running || busy || navigationInFlight) return;
-        if (pausedByHidden && document.visibilityState === 'visible') {
+        if (pausedByHidden && (!doc || doc.visibilityState === 'visible')) {
           pausedByHidden = false;
           addLog('切回前台，恢复自动浏览');
           scheduleResume(250);
           return;
         }
         if (state.waitingGateReason) {
-          if (!detectGateState() && hasMainOutletContent()) {
+          if (!detectGateState(doc, loc) && hasMainOutletContent(doc)) {
             state.waitingGateReason = '';
             saveState();
             gateBridge.stopAutoClick();
@@ -3740,33 +3824,46 @@
         if (watchersInstalled) return;
         watchersInstalled = true;
 
-        if (!pageWindow.__ldAutoReaderRouteHooked) {
-          pageWindow.__ldAutoReaderRouteHooked = true;
+        if (pageWindow.history && !hookedHistories.has(pageWindow.history)) {
+          hookedHistories.add(pageWindow.history);
           const wrapHistory = (methodName) => {
             const original = pageWindow.history && pageWindow.history[methodName];
             if (typeof original !== 'function') return;
             pageWindow.history[methodName] = function (...args) {
               const result = original.apply(this, args);
-              document.dispatchEvent(new Event('ld-auto-reader-route'));
+              if (doc && typeof doc.dispatchEvent === 'function' && typeof Event === 'function') {
+                doc.dispatchEvent(new Event('ld-auto-reader-route'));
+              }
               return result;
             };
           };
           wrapHistory('pushState');
           wrapHistory('replaceState');
-          pageWindow.addEventListener('popstate', () => {
-            document.dispatchEvent(new Event('ld-auto-reader-route'));
-          });
+          if (typeof pageWindow.addEventListener === 'function') {
+            pageWindow.addEventListener('popstate', () => {
+              if (doc && typeof doc.dispatchEvent === 'function' && typeof Event === 'function') {
+                doc.dispatchEvent(new Event('ld-auto-reader-route'));
+              }
+            });
+          }
         }
 
-        document.addEventListener('ld-auto-reader-route', handlePossibleRouteChange);
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') {
-            wakeUpIfNeeded('切回前台，恢复检查');
-          }
-        });
-        window.addEventListener('pageshow', () => wakeUpIfNeeded('页面重新激活，恢复检查'));
-        window.addEventListener('online', () => wakeUpIfNeeded('网络恢复，恢复检查'));
-        window.addEventListener('storage', (event) => {
+        if (doc && typeof doc.addEventListener === 'function') {
+          doc.addEventListener('ld-auto-reader-route', handlePossibleRouteChange);
+          doc.addEventListener('visibilitychange', () => {
+            if (doc.visibilityState === 'visible') {
+              wakeUpIfNeeded('切回前台，恢复检查');
+            }
+          });
+        }
+        const onPageShow = () => {
+          // bfcache 恢复时 URL 未必变化，必须复位 navigationInFlight 防止永久锁死
+          navigationInFlight = false;
+          wakeUpIfNeeded('页面重新激活，恢复检查');
+        };
+        win.addEventListener('pageshow', onPageShow);
+        win.addEventListener('online', () => wakeUpIfNeeded('网络恢复，恢复检查'));
+        win.addEventListener('storage', (event) => {
           if (event.key === KEY_STATE) {
             const latest = loadJson(storage, KEY_STATE, null);
             if (latest && latest.running === false && isTabActive()) {
@@ -3799,9 +3896,10 @@
           saveState();
           lockManager.release();
         };
-        window.addEventListener('beforeunload', onUnload);
-        window.addEventListener('pagehide', onUnload);
-        if (pageWindow && pageWindow !== window && typeof pageWindow.addEventListener === 'function') {
+        win.addEventListener('beforeunload', onUnload);
+        win.addEventListener('pagehide', onUnload);
+        if (pageWindow && pageWindow !== win && typeof pageWindow.addEventListener === 'function') {
+          pageWindow.addEventListener('pageshow', onPageShow);
           pageWindow.addEventListener('beforeunload', onUnload);
           pageWindow.addEventListener('pagehide', onUnload);
         }
@@ -3810,11 +3908,11 @@
           watchdogTimerId = setInterval(() => {
             handlePossibleRouteChange();
             if (!isTabActive() || !state.running) return;
-            if (document.visibilityState === 'hidden') return;
+            if (doc && doc.visibilityState === 'hidden') return;
 
             if (state.waitingGateReason) {
-              const gate = detectGateState();
-              if (!gate && hasMainOutletContent()) {
+              const gate = detectGateState(doc, loc);
+              if (!gate && hasMainOutletContent(doc)) {
                 state.waitingGateReason = '';
                 saveState();
                 gateBridge.stopAutoClick();
@@ -3826,7 +3924,7 @@
 
             if (standbyByLock) {
               void lockManager.tryAcquire().then((acquired) => {
-                if (acquired && state.running && standbyByLock && !busy) {
+                if (acquired && isTabActive() && state.running && standbyByLock && !busy) {
                   reloadFromStorage();
                   standbyByLock = false;
                   addLog('接管自动化主控权，继续浏览');
@@ -3858,11 +3956,11 @@
 
         const mountAfterReady = () => {
           updater = createUpdater({ state, saveState, addLog, syncUi });
-          panelCtrl = createPanelController({
+          panelCtrl = deps.panelCtrl || createPanelController({
             store,
             updater,
             getCurrentVersion,
-            onStart: start,
+            onStart: () => { void start(); },
             onStop: () => stop(),
             onReset: resetCache,
             onSetListMode: setListMode,
@@ -3871,8 +3969,10 @@
             onToggleTheme: toggleTheme,
             getStandbyByLock: () => standbyByLock,
             getIsTabActive: isTabActive,
+            doc,
+            win,
           });
-          navigatorCtrl = createDiscourseNavigator({
+          navigatorCtrl = deps.navigatorCtrl || createDiscourseNavigator({
             pageWindow,
             store,
             lockManager,
@@ -3918,16 +4018,48 @@
           updater.scheduleAutoUpdateCheck();
         };
 
-        if (document.readyState === 'loading') {
-          document.addEventListener('DOMContentLoaded', mountAfterReady, { once: true });
+        if (doc && doc.readyState === 'loading') {
+          doc.addEventListener('DOMContentLoaded', mountAfterReady, { once: true });
           return;
         }
         mountAfterReady();
       }
 
-      init();
+      function destroy() {
+        bumpRunEpoch();
+        if (watchdogTimerId !== null) {
+          clearInterval(watchdogTimerId);
+          watchdogTimerId = null;
+        }
+        if (panelCtrl && typeof panelCtrl.unmount === 'function') {
+          panelCtrl.unmount();
+        }
+        lockManager.release();
+      }
+
+      return {
+        init,
+        destroy,
+        start,
+        stop,
+        setReviewWaitMs,
+        getState: () => state,
+        getFlags: () => ({
+          busy,
+          standbyByLock,
+          navigationInFlight,
+          pausedByHidden,
+          tabActive: isTabActive(),
+        }),
+      };
     }
-    return { startLinuxDoRunner };
+
+    function startLinuxDoRunner(pageWindow) {
+      const controller = createRunnerController(pageWindow);
+      controller.init();
+      return controller;
+    }
+    return { createRunnerController, startLinuxDoRunner };
   };
 
   // === entry: ./main.js ===

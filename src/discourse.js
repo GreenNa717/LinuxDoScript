@@ -524,7 +524,7 @@ export function createDiscourseNavigator({
       const step = Math.max(480, Math.floor(window.innerHeight * 0.85));
       const maxTop = Math.max(0, totalHeight - window.innerHeight);
       const nextTop = Math.min(maxTop, window.scrollY + step);
-      window.scrollTo({ top: nextTop, behavior: 'auto' });
+      window.scrollTo({ top: nextTop, behavior: 'smooth' });
       updateStatus(`深读帖子 ${topicId}（第 ${pass} 屏）`);
 
       const atBottom = nextTop >= maxTop - 24;
@@ -646,7 +646,7 @@ export function createDiscourseNavigator({
           if (!isRunActive(epoch)) return false;
           const ratio = i === passes ? 1 : clamp((i / passes) * (0.9 + Math.random() * 0.15), 0.1, 1);
           const nextTop = Math.round(currentScrollable * ratio);
-          window.scrollTo({ top: nextTop, behavior: 'auto' });
+          window.scrollTo({ top: nextTop, behavior: 'smooth' });
           const scrollPause = randomInt(CONFIG.scrollIntervalMinMs, CONFIG.scrollIntervalMaxMs);
           if (!(await waitEpoch(scrollPause, epoch))) return false;
         }
